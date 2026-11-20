@@ -1,0 +1,178 @@
+WAM MENTOR LOG APP - AZURE HOSTING RECOMMENDATION
+=================================================
+Prepared: 20 Nov 2026
+Funding: USD $2,000/year Microsoft Azure nonprofit grant (first-party Azure services only)
+Note: Costs are approximate USD list prices for Australia East. Verify in the Azure Pricing Calculator.
+
+
+1. PROBLEM
+----------
+WAM needs a responsive web app for mentor logs that:
+  - Is hosted in Azure, in an Australian region, within the $2,000/year grant
+  - Is secure (WAF, private networking, least-privilege access)
+  - Needs little ongoing maintenance
+  - Is portable, so it can be redeployed outside Azure if needed
+
+
+2. RECOMMENDED ARCHITECTURE (CONTAINER-FIRST)
+---------------------------------------------
+Users
+  -> Azure Front Door Standard (TLS, custom domain, rate-limit/geo custom rules)
+  -> WAF container (NGINX + OWASP Core Rule Set) on Azure Container Apps
+  -> Web/API container (Next.js, standalone build) on Azure Container Apps
+  -> Azure Database for PostgreSQL Flexible Server (private VNet access)
+
+Supporting services:
+  - Azure Container Registry (Basic) - container images
+  - Azure Key Vault - secrets
+  - Log Analytics + Application Insights - logs, metrics, alerts
+  - Microsoft Entra External ID - mentor/mentee sign-in (standard OIDC)
+  - Container Apps Jobs - DB migrations, scheduled reminder emails
+
+Region: Australia East (Sydney). Backups geo-redundant to Australia Southeast.
+
+
+3. COMPONENT PLAN
+-----------------
+Component                 | Container?            | On Azure                       | Elsewhere
+--------------------------|-----------------------|--------------------------------|---------------------------
+Web + API (Next.js)       | Yes                   | Container App                  | Any Docker host / K8s
+DB migrations             | Yes                   | Container Apps Job             | docker compose run
+Reminder emails (SMTP)    | Yes                   | Scheduled Container Apps Job   | cron container
+WAF (NGINX + OWASP CRS)   | Yes                   | Container App in front of web  | Same image
+Database (PostgreSQL)     | Dev only              | PostgreSQL Flexible Server     | RDS / Cloud SQL / container
+Authentication            | Optional (Keycloak)   | Entra External ID via OIDC     | Swap OIDC provider in config
+
+Why the database is not containerised in production:
+  - Container Apps are designed for stateless workloads
+  - Postgres on network file storage performs poorly and risks corruption
+  - Managed Postgres gives automated backups, patching and point-in-time restore
+  - Portability is kept: it is standard PostgreSQL (pg_dump / restore anywhere)
+
+
+4. PORTABILITY PRINCIPLES
+-------------------------
+  - One docker-compose.yml runs the full stack locally or on any VM
+  - Terraform (not Bicep) for Azure infrastructure
+  - All configuration via environment variables; no Azure SDKs in app code
+  - Standard OCI images (ACR, or GitHub Container Registry for neutrality)
+  - Database access via an ORM (Prisma/Drizzle); no vendor-specific SQL
+  - Auth via a standard OIDC library (Auth.js), not platform built-in auth
+  - Emails sent from app code via SMTP/API, not Logic Apps
+
+
+5. NON-FUNCTIONAL REQUIREMENTS
+------------------------------
+5.1 Security / WAF
+  - WAF container with OWASP Core Rule Set (avoids Front Door Premium ~$330/month)
+  - Front Door Standard custom rules: rate limiting, geo-filter (Australia), bot blocking
+  - Container Apps ingress restricted to the AzureFrontDoor.Backend service tag
+    and validated X-Azure-FDID header (prevents bypassing Front Door)
+  - Images scanned in CI (Trivy); containers run as non-root
+
+5.2 Load balancing and scaling
+  - Built-in Container Apps ingress load-balances across replicas
+  - HTTP scale rule (e.g. 50 concurrent requests per replica), min 1 / max 5
+  - Multiple revisions mode: blue/green deployment, traffic split, instant rollback
+  - Liveness/readiness probes on /api/health
+
+5.3 Networking
+  - Container Apps environment (workload profiles, consumption) in a dedicated VNet subnet
+  - PostgreSQL with private VNet access, public access disabled, private DNS
+  - Optional private endpoints for Key Vault / ACR (~$7/month each)
+
+5.4 Identity and secrets
+  - User-assigned managed identity for image pulls and Key Vault access
+  - Key Vault references for Container Apps secrets; nothing in images or pipelines
+  - Postgres Entra authentication via managed identity (no DB password)
+
+5.5 RBAC
+  Who                          | Role                                              | Scope
+  -----------------------------|---------------------------------------------------|---------------------
+  WAM admins                   | Owner                                             | Subscription
+  TCS developers (guests)      | Contributor                                       | Resource group
+  TCS lead                     | RBAC Administrator, limited by conditions to      | Resource group
+                               | AcrPull and Key Vault Secrets User                |
+  GitHub Actions (OIDC,        | Container Apps Contributor + AcrPush              | Resource group / ACR
+  no stored secrets)           |                                                   |
+  App managed identity         | AcrPull, Key Vault Secrets User                   | ACR, Key Vault
+  Support / auditors           | Reader, Cost Management Reader                    | Resource group
+  Postgres: Entra group as DB admin; app role limited to its own schema.
+
+5.6 CI/CD
+  1. Terraform provisions all infrastructure
+  2. Multi-stage Dockerfile (node:alpine, non-root, Next.js standalone)
+  3. GitHub Actions: OIDC login -> build -> Trivy scan -> push to ACR (git SHA tag)
+     -> run migration job -> deploy new revision -> shift traffic
+  4. Dev and Prod as separate Container Apps; manual approval gate for Prod
+
+5.7 Monitoring, backup and DR
+  - OpenTelemetry to Application Insights; Log Analytics daily cap (~1 GB)
+  - Alerts: 5xx rate, replica restarts, DB CPU/storage, budget at 50/80/100%
+  - Postgres backups 7-35 days, geo-redundant to Australia Southeast
+
+
+6. ESTIMATED MONTHLY COST (USD)
+-------------------------------
+  Container App - web (1 replica, 0.5 vCPU / 1 GiB)   $20-30
+  Container App - WAF                                 $10-15
+  PostgreSQL Flexible Server B1ms + 32 GB             $15-20
+  Front Door Standard                                 $35-45
+  Container Registry Basic                            $5
+  Log Analytics, Key Vault, other                     $5-10
+  ----------------------------------------------------------
+  Total                                   ~$90-125/month (~$1,100-1,500/year)
+
+  Within the $2,000/year grant. Cost levers if needed:
+  - Drop Front Door; use Container Apps managed certificate + WAF container (saves ~$35-45)
+  - Scale web to min 0 replicas (cheaper, but cold starts)
+
+
+7. RESPONSES TO WAM'S QUESTIONS
+-------------------------------
+Q1. Email address for Azure access invitation
+    Individual TCS corporate emails for each developer (no shared or personal
+    accounts). MFA enforced on guest accounts.
+
+Q2. Proposed Azure services and hosting architecture
+    See Sections 2-5: Container Apps (web, WAF, jobs), PostgreSQL Flexible Server,
+    Front Door Standard, Container Registry, Key Vault, Application Insights,
+    Entra External ID.
+
+Q3. Costs outside the $2,000 grant
+    - Estimated usage (~$1,100-1,500/year) fits within the grant
+    - Grant does NOT cover Marketplace/third-party offers, reserved instances or
+      support plans; unused credit does not roll over; subscription moves to
+      pay-as-you-go once credit is exhausted
+    - Possible non-Azure costs: custom domain, third-party email service
+    - Recommend budget alerts so WAM's card is never charged unexpectedly
+
+Q4. Is Contributor on a dedicated resource group sufficient?
+    Mostly yes. Contributor cannot assign roles, which are needed for managed
+    identity (ACR, Key Vault) and the CI/CD identity. Either WAM performs these
+    role assignments, or grants RBAC Administrator limited by conditions to
+    specific roles on the resource group only.
+
+Q5. Additional permissions or administrative access
+    - WAM to register resource providers at subscription level
+      (Microsoft.App, Microsoft.DBforPostgreSQL, Microsoft.ContainerRegistry,
+      Microsoft.Cdn, Microsoft.KeyVault, Microsoft.OperationalInsights)
+    - App registrations in Entra (WAM creates, or grants Application Developer)
+    - WAM to create the Entra External ID tenant and invite TCS
+    - Cost Management Reader for cost visibility
+    - No subscription Owner access required; WAM keeps full admin oversight
+
+Q6. Can the application and database be hosted in an Australian region?
+    Yes. All resources in Australia East (Sydney), backups geo-redundant to
+    Australia Southeast (Melbourne). Entra External ID tenant location set to
+    Australia so user data remains onshore.
+
+
+8. NEXT STEPS
+-------------
+  1. WAM confirms responses above and creates resource group + guest invitations
+  2. WAM registers resource providers and creates External ID tenant
+  3. TCS builds web Dockerfile and docker-compose stack (local)
+  4. TCS adds WAF container, then jobs (migrations, reminders)
+  5. TCS provisions Azure via Terraform and sets up GitHub Actions
+  6. Security review, budget alerts, go-live
