@@ -176,3 +176,135 @@ Q6. Can the application and database be hosted in an Australian region?
   4. TCS adds WAF container, then jobs (migrations, reminders)
   5. TCS provisions Azure via Terraform and sets up GitHub Actions
   6. Security review, budget alerts, go-live
+
+
+V's Proposal
+=================
+
+
+Thank you for the detailed discussion and for walking us through the current mentor logging process.
+ 
+To ensure we have a common understanding across both teams, I have summarised below the agreed scope, expected solution capabilities, key boundaries and information still required to progress the design.
+ 
+1. Agreed objective
+The solution will replace the current Word and email-based mentor logging process with a secure, mobile-friendly digital experience.
+The primary objectives are to:
+•	Make mentor logging quicker and easier
+•	Enable mentors to submit information after each mentoring interaction rather than waiting until month-end
+•	Improve the timeliness and consistency of information received by Coordinators
+•	Enable earlier identification of non-urgent support or follow-up requirements
+•	Reduce manual administration for mentors and Coordinators
+•	Provide basic visibility of mentor activity and log submissions
+ 
+2. Confirmed solution scope
+Mentor experience
+The solution will enable mentors to:
+•	Register and securely access the solution using their personal email
+•	Complete the standard mentor-log form digitally
+•	Save an incomplete log as a draft and return to it later
+•	Submit a separate log after each mentoring interaction
+•	View confirmation that the log has been submitted
+•	Access previously submitted logs, subject to the agreed retention period
+•	Request a non-urgent follow-up call from their Coordinator
+•	Receive relevant WAM reminders, communications and resource information
+Coordinator experience
+The solution will enable Coordinators to:
+•	Access logs submitted by their assigned mentors
+•	Receive an email notification when a new log or non-urgent follow-up request is submitted
+•	Review submitted information before it is retained in Apricot
+•	Identify outstanding logs, support requests and required follow-up
+•	View basic mentor activity information, including submission frequency and timeliness
+•	Send relevant reminders and communications to mentors
+Mentor-log information
+The digital form will be based on WAM’s existing standard mentor-log template and will capture information such as:
+•	Participant first name and surname initial
+•	Mentor name
+•	Interaction and submission dates
+•	Interaction type
+•	Brief description of activities and observations
+•	Identified concerns and actions taken
+•	Follow-up requirements
+•	Mentor wellbeing or stress indicator
+•	Request for a Coordinator follow-up call
+ 
+3. Apricot and process boundary
+•	Apricot will remain WAM’s long-term system of record.
+•	The new solution will remain separate from Apricot.
+•	Coordinators will review submitted mentor logs before uploading the appropriate record into Apricot.
+•	Direct integration with Apricot is not currently required.
+•	Any clarification or correction between a mentor and Coordinator will continue through WAM’s existing communication channels, such as phone, text or email.
+•	The mentor only needs confirmation that the log has been submitted. Visibility of the subsequent Apricot upload is not required.
+ 
+4. Notifications and urgent matters
+•	Routine system notifications, including new submissions and non-urgent follow-up requests, can be sent by email.
+•	The solution may also support WAM reminders and communications for supervision meetings, professional-development sessions and similar activities.
+•	The solution will not be used as an emergency or crisis-reporting channel.
+•	Urgent or safeguarding matters will continue to follow WAM’s existing phone, emergency and critical-incident procedures.
+•	Appropriate guidance should be displayed within the solution to make this distinction clear to mentors.
+ 
+5. User and relationship model
+•	A mentor will generally have one active participant relationship.
+•	Each mentor will have an assigned Coordinator.
+•	A Coordinator may support multiple mentors.
+•	Access to participant-related information will be limited according to the user’s role and active mentoring relationship.
+•	Participant identification within the solution will be minimised, using the participant’s first name and surname initial where appropriate.
+ 
+6. Reporting scope
+The solution will provide basic operational visibility, including:
+•	Number of mentor interactions and logs submitted
+•	Submission frequency and timeliness
+•	Mentor-level activity
+•	Outstanding or missing logs
+•	Non-urgent support requests
+•	Follow-up actions identified through submitted logs
+Broader historical and organisational reporting will continue to be supported through Apricot.
+ 
+7. Security and data principles
+The solution design will consider:
+•	Australian data hosting, where required
+•	Encryption of data in transit and at rest
+•	Multi-factor authentication
+•	Separate permissions for mentors, Coordinators and administrators
+•	Minimum necessary participant information
+•	Audit history for log submission and Coordinator review
+•	Automated backup
+•	Defined retention and deletion controls
+•	Relevant Australian privacy and safeguarding requirements
+ 
+8. Information and decisions required from WAM
+To finalise the solution design, WAM’s support is required for the following genuinely open items:
+Microsoft environment
+•	Current Microsoft 365 and Power Platform licensing details
+•	Confirmation of any existing Azure subscription or Power Platform environment
+•	Contact for the person or provider responsible for administering WAM’s Microsoft environment
+Registration and access administration
+•	Final process for inviting, verifying and approving mentors
+•	Final multi-factor authentication expectations
+•	WAM owner responsible for activating, updating, pausing and removing user access
+Relationship administration
+•	How mentor-to-participant and mentor-to-Coordinator assignments will initially be provided
+•	WAM owner responsible for maintaining assignment changes, pauses and closures
+Review and correction process
+•	Whether a mentor can edit a submitted log
+•	How corrections or clarification requests should be handled after Coordinator review
+•	Whether Coordinator review must be formally recorded in the solution
+Retention and deletion
+•	Final retention period for submitted logs within the solution
+•	Whether deletion should be triggered by successful Apricot upload, completion of the mentoring relationship or a defined period
+•	Whether notification is required before a record is deleted
+Governance and ownership
+•	WAM contact responsible for formally confirming privacy, safeguarding, audit and data-hosting requirements
+•	WAM business owner for the solution
+•	Ongoing technical support and maintenance model after handover
+•	WAM representatives who will participate in solution validation and final acceptance
+ 
+9. Next steps
+Once the pending inputs are available, the next activities will be to:
+•	Confirm the detailed user journeys and business rules
+•	Finalise the role and access model
+•	Define the application data model and workflows
+•	Validate the Microsoft environment and licensing position
+•	Confirm the solution architecture and implementation approach
+•	Finalise delivery roles, dependencies, risks and acceptance criteria
+
+
