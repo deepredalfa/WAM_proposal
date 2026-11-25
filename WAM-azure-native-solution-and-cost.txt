@@ -1,0 +1,374 @@
+WAM MENTOR LOG APP - AZURE CLOUD-NATIVE SOLUTION AND COST ANALYSIS
+===================================================================
+Prepared: 25 Nov 2026 (revised: Google/Gmail sign-in, no Entra External ID, managed identities only)
+Basis: WAM-requirement.txt (container-first, cloud-agnostic proposal dated 20 Nov 2026)
+Funding: USD $2,000/year Microsoft Azure nonprofit grant (~$167/month, first-party services only)
+
+IMPORTANT - PRICE CAVEAT
+All prices are approximate USD pay-as-you-go list prices for Australia East,
+from the author's knowledge of Azure pricing. They were NOT checked live. Verify
+every line in the Azure Pricing Calculator before committing. Australian
+invoices also add 10% GST; confirm whether the grant credit offsets GST.
+Treat every figure as +/-15%.
+
+
+1. WHAT "AZURE CLOUD-NATIVE" MEANS HERE
+---------------------------------------
+The original proposal deliberately avoids Azure-specific features (own WAF
+container, Terraform, no Azure SDKs, SMTP email, Auth.js, Postgres).
+This proposal does the opposite: it uses managed PaaS services and their
+built-in capabilities to remove operational work. Portability is traded for
+lower maintenance, which suits WAM's "little ongoing maintenance" requirement.
+
+Principle                      Container-first (original)         Cloud-native (this document)
+-----------------------------  ---------------------------------  ----------------------------------
+Compute                        Container Apps (web, WAF, jobs)    Azure App Service (Linux, Node)
+WAF                            Self-run NGINX + OWASP CRS         Front Door WAF policy (managed)
+Scheduled jobs / reminders     Container Apps Job                 Azure Functions (timer trigger)
+Email                          SMTP / third party                 Azure Communication Services Email
+Database                       PostgreSQL Flexible Server         Azure SQL Database (Entra-only auth)
+Auth                           Auth.js + OIDC                     App Service Authentication
+                                                                  (Easy Auth), Google provider:
+                                                                  users sign in with Gmail
+Authorisation                  App code                           Roles in an app_user table in
+                                                                  Azure SQL, checked by app code
+App-to-Azure access            Managed identity                   Managed identity (App Service,
+                                                                  Functions): SQL, Key Vault, ACS
+Secrets                        Key Vault refs                     Key Vault refs; holds ONLY the
+                                                                  Google client secret + session key
+Data access                    ORM (Prisma/Drizzle)               Plain parameterised SQL, no ORM
+Migrations                     Container Apps Job                 CI/CD pipeline step (plain SQL
+                                                                  scripts, e.g. DbUp/Flyway/sqlcmd)
+IaC                            Terraform                          Bicep
+Deploy                         Container revisions                App Service deployment slots
+Monitoring                     OpenTelemetry -> App Insights      Application Insights SDK / auto-instr.
+
+Containers can still be used on App Service ("Web App for Containers"), but
+the native zip/Node deploy needs no registry, so Container Registry ($5/mo)
+is dropped.
+
+
+2. ARCHITECTURE
+---------------
+Users (mentees, mentors, approvers, admins)
+  -> Azure Front Door Standard (TLS, custom domain, managed certificate,
+     WAF policy: rate limit, geo-filter Australia, custom rules)
+  -> Azure App Service, Linux, Node 20 LTS  (Next.js web + API)
+       - Access restricted to AzureFrontDoor.Backend service tag + X-Azure-FDID
+       - System-assigned managed identity (the app's only credential to Azure)
+       - Easy Auth, Google provider (OIDC): "Sign in with Google" for Gmail users
+       - Regional VNet integration
+  -> Azure SQL Database (Entra-only auth, managed identity, no SQL passwords)
+
+Users never have a password in WAM's systems: Google authenticates them, and
+the app admits only verified Google emails listed (active) in the app_user table.
+
+Supporting services:
+  - Azure Key Vault (Standard, RBAC mode)      holds ONLY the Google OAuth client secret
+                                               and the session-signing key, read through
+                                               Key Vault references + managed identity.
+                                               No user passwords, no SQL password.
+  - Azure Functions (Consumption, timer)       reminder emails, overdue-log digests
+  - Azure Communication Services Email         transactional email from a WAM domain
+  - Azure Storage account                      Functions runtime, queue, optional attachments
+  - Application Insights + Log Analytics       logs, metrics, alerts (daily cap set)
+  - Azure Monitor alerts + Cost Management     5xx, latency, DB DTU/storage, budgets 50/80/100%
+  - Microsoft Defender for Cloud               FREE tier only (CSPM recommendations)
+  - Azure DNS (optional)                       custom domain zone
+
+Region: Australia East (Sydney). SQL geo-redundant backup pairs to Australia
+Southeast (Melbourne). All WAM data stays in Australia; only the Google
+sign-in handshake happens with Google.
+
+Environments: Dev and Prod in one resource group each, one subscription.
+Approval gate on Prod deployments via GitHub Environments.
+
+
+3. APPLICATION ROLES AND LOG APPROVAL WORKFLOW
+----------------------------------------------
+Roles are stored in an app_user table (email, role, status) in Azure SQL and
+enforced by app middleware on every request:
+  Mentor        Create and edit own log entries, submit for approval
+  Approver      Review, approve or reject (with comment) logs of assigned
+                mentors/mentees; separate role as WAM requires
+  Admin         Manage users, assignments, reports (WAM staff)
+
+Workflow: Draft -> Submitted -> Approved | Rejected(with comment) -> resubmit.
+Every state change is written to an append-only audit table (who, when, from,
+to). Approvers cannot approve their own entries (enforced in code and a DB
+constraint).
+
+Sign-in rules (enforced in app code after Easy Auth):
+  - Google must return a verified email (email_verified = true).
+  - The email must match an ACTIVE app_user row; unknown Gmail accounts are
+    rejected, so a valid Google login alone grants nothing.
+  - Easy Auth is set to "require authentication"; unauthenticated requests
+    are redirected to Google. Sessions are short-lived.
+
+Onboarding mentors (WAM requirement):
+  - Admin page bulk-uploads a CSV of mentor Gmail addresses (or adds them
+    one by one) into app_user with a role.
+  - The app emails an invitation via Azure Communication Services Email,
+    called with a managed-identity token (no SMTP password).
+  - Mentor clicks "Sign in with Google"; first login shows a short guide.
+  - Leavers are set to disabled by an admin (immediate lock-out).
+
+Limits of Gmail sign-in:
+  - WAM cannot enforce 2-step verification on personal Gmail accounts or see
+    account compromise. Mitigations: invite-only access, short sessions,
+    audit trail, and a welcome-email nudge to enable Google 2-Step
+    Verification. Google Workspace for Nonprofits would give more control.
+
+
+4. NETWORKING AND SECURITY
+--------------------------
+  - Front Door Standard WAF policy, CUSTOM RULES ONLY: rate limiting,
+    geo-filter (allow AU; add others if overseas mentors exist), IP rules.
+  - Front Door Standard has NO Microsoft-managed OWASP/DRS rule set and NO
+    bot protection; those need Premium (~$330/month base), which exceeds the
+    whole budget. See Section 7 for the options and the residual risk.
+    (The original document lists bot blocking on Standard; as far as the
+    author knows that is Premium-only. Verify.)
+  - App Service access restriction: allow only service tag AzureFrontDoor.Backend
+    plus header X-Azure-FDID match; SCM site restricted to TCS/WAM IPs or disabled.
+  - HTTPS only, TLS 1.2+, FTP disabled, security headers set in Next.js.
+  - Azure SQL: Entra-only auth, public access disabled. Reach it via a VNet
+    service endpoint (free) in the lean tier, or a private endpoint (~$8/mo)
+    in the recommended tier. Auditing to Log Analytics.
+  - Key Vault: RBAC mode, soft delete and purge protection on. Contents
+    limited to the Google OAuth client secret and the session-signing key.
+    NO user passwords and NO database password are stored anywhere.
+  - Managed identities for all app-level access:
+      App Service  -> Azure SQL (Entra token, contained user, DML only)
+      App Service  -> Key Vault (Key Vault references)
+      App Service / Functions -> Communication Services Email (Entra token)
+      Functions    -> Azure SQL (own identity, only the rights the job needs)
+      GitHub CI    -> Azure (OIDC federated credential, no stored secret)
+    Confirm the exact role needed to send ACS Email with an Entra token.
+  - No ORM: all SQL is parameterised (no string-built queries); enforce by
+    lint rule and code review. This is the main SQL-injection defence
+    because the WAF has custom rules only.
+  - Dependency and container-free: scan dependencies in CI (GitHub
+    Dependabot + CodeQL, free) instead of Trivy on images.
+
+RBAC (as in the original, adjusted for resources):
+  WAM admins                  Owner                          Subscription
+  TCS developers (guests)     Contributor                    Resource group
+  TCS lead                    RBAC Administrator (conditions: Key Vault
+                              Secrets User, Website Contributor) Resource group
+  GitHub Actions (OIDC)       Website Contributor            Resource group
+  App managed identity        Key Vault Secrets User; SQL contained user (db_datareader/
+                              db_datawriter, no DDL); send on ACS  Key Vault, SQL DB, ACS
+  Functions managed identity  SQL contained user limited to the job's tables; send on ACS
+  (Entra ID is used only for WAM staff / TCS guest access and managed identities,
+   not for end-user login.)
+  Support / auditors          Reader, Cost Management Reader Resource group
+  SQL: Entra group as admin; migrations run under a separate CI identity.
+
+
+5. CI/CD
+--------
+  1. Bicep provisions all infrastructure (what-if on pull requests).
+  2. GitHub Actions with OIDC (no stored secrets): build Next.js standalone,
+     run tests, CodeQL, deploy zip to the staging slot / Dev app.
+  3. Run DB migrations (plain SQL scripts, no ORM) as a pipeline step under a
+     dedicated migration identity before the swap. Keep them backward compatible.
+  4. Health check /api/health on the staging slot, then slot swap to Prod
+     (instant rollback by swapping back). Prod needs manual approval.
+  (Lean tier has no slots: deploy directly with health-check-based rollback.)
+
+
+6. MONTHLY COST ESTIMATE (USD, Australia East, approximate)
+------------------------------------------------------------
+Assumptions: ~100-300 active users, a few hundred log entries a day at most,
+<20 GB web egress a month, <5,000 emails a month, DB < 5 GB, 24x7 operation,
+no reserved instances (grant does not cover them).
+
+6.1 TIER 1 - LEAN (recommended starting point)
+Prod on App Service B2, Dev on B1, no deployment slots, VNet service endpoints.
+
+Item                                                      Low    High
+--------------------------------------------------------  -----  -----
+App Service plan B2 Linux (2 vCPU, 3.5 GB) - Prod           28     32
+App Service plan B1 Linux (1 vCPU, 1.75 GB) - Dev           13     16
+Front Door Standard (base ~$35 + requests/egress)           38     48
+  incl. WAF policy with custom rules
+Azure SQL Database S0 (10 DTU, 250 GB max) - Prod           15     20
+Azure SQL Database Basic (5 DTU, 2 GB) - Dev                 5      5
+Azure Functions Consumption (timer; free grant)              0      1
+Storage account (Functions, queue)                           1      3
+Azure Communication Services Email (~$0.25/1,000)            1      3
+Key Vault Standard (ops <100k/mo)                            1      1
+Application Insights / Log Analytics (5 GB free; cap 0.5 GB/day)  0     8
+Azure Monitor alert rules (~10 metric/log alerts)            1      3
+Azure DNS zone + queries (optional)                          1      2
+Google sign-in (OAuth client, free), managed identities      0      0
+Defender for Cloud (free tier)                               0      0
+--------------------------------------------------------  -----  -----
+TOTAL per month                                           ~$103  ~$142
+TOTAL per year                                         ~$1,240 ~$1,700
+Mid-point: ~$122/month, ~$1,470/year (+10% GST if applicable: ~$1,620)
+
+6.2 TIER 2 - RECOMMENDED IF BLUE/GREEN AND PRIVATE ENDPOINT ARE WANTED
+Prod on App Service S1 (staging slot for blue/green; Dev as a second slot),
+private endpoint to SQL, SQL S0 for both environments.
+
+Item                                                      Low    High
+--------------------------------------------------------  -----  -----
+App Service plan S1 Linux (slots, autoscale, backups)       80     90
+  (prod + staging slot + dev slot on the same plan)
+Front Door Standard + WAF custom rules                      38     48
+Azure SQL Database S0 - Prod                                15     20
+Azure SQL Database Basic - Dev                               5      5
+Private endpoint for Azure SQL (+ data processed)            7      9
+Functions, storage, ACS email, Key Vault                     3      8
+App Insights / Log Analytics (daily cap)                     0      8
+Alert rules, DNS                                             2      5
+Google sign-in, Defender free tier                           0      0
+--------------------------------------------------------  -----  -----
+TOTAL per month                                           ~$150  ~$193
+TOTAL per year                                         ~$1,800 ~$2,320
+Mid-point: ~$170/month, ~$2,040/year  -> AT OR OVER THE GRANT. Not
+recommended unless WAM accepts a possible small overage or the figures
+confirm at the low end. Dev slot shares production resources: a runaway dev
+test can affect prod.
+
+6.3 TIER 3 - FULL NATIVE HARDENING (NOT AFFORDABLE, shown for reference)
+  Front Door Premium (base ~$330) with managed OWASP/DRS rules, bot
+  protection and Private Link to the app:    ~$330-360/month for FD alone.
+  Application Gateway WAF_v2 is similar (~$320+/month fixed).
+  Total with the rest of Tier 2: ~$500/month (~$6,000/year). Exceeds the grant
+  roughly threefold.
+
+6.4 TIER 0 - CHEAPEST OPTION, NO WAF (for comparison)
+  Azure Static Web Apps Standard (~$9/month, built-in custom OIDC auth and
+  managed Functions API) + Azure SQL S0 + misc: roughly $40-55/month
+  (~$500-650/year). It has no WAF and weaker network isolation, and its
+  Next.js server-side support is limited. Fails the WAF requirement, so
+  it is not recommended.
+
+
+7. THE WAF DECISION (BIGGEST COST AND RISK ITEM)
+------------------------------------------------
+The requirement is WAF + private networking within $2,000/year. Options:
+
+  A. Front Door Standard + custom rules (Tier 1/2). ~$40-50/month.
+     Gives TLS, global edge, DDoS L3/4 protection, rate limiting, geo-block.
+     Does NOT inspect for SQLi/XSS signatures. Mitigate in code: parameterised
+     queries only (ORM), output encoding (React default), strict CSP, input
+     validation (zod), dependency scanning.
+  B. Front Door Premium. Real managed rules but ~$330/month. Over budget.
+  C. Keep the original self-run NGINX + OWASP CRS container in front of the
+     app. Needs Container Apps or a container on App Service, adds ~$10-15/mo
+     and maintenance, and loses native simplicity. Possible hybrid if WAM
+     insists on signature-based inspection.
+  D. Skip Front Door and rely on App Service built-in managed certificate
+     with IP restrictions. Saves ~$40/month but loses WAF and rate limiting.
+
+Recommendation: A, with the application-level mitigations above, documented
+in the security review. Revisit Premium only if funding rises.
+
+
+8. COMPARISON WITH THE CONTAINER-FIRST PROPOSAL
+-----------------------------------------------
+                         Container-first (original)    Azure-native Tier 1
+Monthly cost (their est.) ~$90-125                      ~$103-142
+Signature WAF            Yes (NGINX + CRS, self-run)   No (custom rules only)
+Operational burden       Higher (images, CRS tuning,    Lower (no containers, no
+                         base-image patching, ACR)      WAF tuning, no registry)
+Blue/green               Yes (revisions)                Tier 2 only (slots)
+Scale to zero            Yes                            No (App Service always on)
+Portability              High                           Low-medium (App Service,
+                                                        Functions, ACS, Azure SQL,
+                                                        Bicep are Azure-specific)
+DB                       PostgreSQL                     Azure SQL (PostgreSQL
+                                                        Flexible B1ms ~$15-22 is a
+                                                        drop-in alternative)
+
+Note on the original estimate: Container Apps at min 1 replica, always
+active (0.5 vCPU / 1 GiB) can cost more than its $20-30 line when the
+replica is not idle, and its Front Door line omits request/egress charges.
+Realistic container-first total is probably ~$100-140/month. The two options
+cost about the same; the choice is operations versus portability and WAF type.
+
+
+9. COSTS THE GRANT DOES NOT COVER / HIDDEN COSTS
+------------------------------------------------
+  - Marketplace/third-party offers, reserved instances, support plans:
+    excluded by the grant. Paid Defender plans: avoid.
+  - Domain registration (~$15-30 AUD/year) at a registrar.
+  - Google Cloud project for the OAuth client: free. Owned by WAM. The consent
+    screen must be "External", published to production, with a privacy
+    policy URL; scopes openid/email/profile need no sensitive-scope review.
+  - Bandwidth: Front Door egress ~$0.15-0.20/GB; App Service outbound has a
+    free allowance (~100 GB). Low risk for a log app. Large attachment
+    uploads would change this: avoid storing files, or add a Blob container
+    (~$0.03/GB/month) with a size limit.
+  - Log Analytics ingestion over the free 5 GB: ~$4-5/GB. Daily cap prevents
+    surprises. Disable verbose request logging.
+  - Azure SQL backups: PITR and GRS storage are included up to the database
+    size; long-term retention (LTR) costs extra: leave it off.
+  - Credit does not roll over; once exhausted the subscription moves to
+    pay-as-you-go. Configure budgets with action to alert WAM and TCS.
+
+
+10. COST LEVERS
+---------------
+  - Run Dev only on F1 (free, 60 CPU-min/day) or in a slot to save ~$13-15/month.
+  - Azure SQL serverless (auto-pause) for Dev: near $0 while paused, but
+    ~$0.11/GB/month storage still applies.
+  - Right-size to B1 for Prod if Next.js memory stays under ~1.5 GB (saves ~$15).
+  - Schedule: App Service plans cannot be stopped to save money; delete and
+    recreate Dev plan only if it is rarely used (Bicep makes this cheap).
+  - 1-year savings plan/reserved instance would cut App Service ~30% but is
+    NOT covered by the grant, so unsuitable.
+
+
+11. RISKS
+---------
+  - No signature-based WAF in the affordable tiers (Section 7).
+  - Tier 2 sits at the edge of the grant; price changes or GST could push it over.
+  - App Service Basic has no autoscale, no slots: a bad deploy means a short
+    outage. Acceptable for a mentor log tool with non-critical availability.
+  - Easy Auth and Azure SQL lock-in: moving off Azure later means rewriting
+    auth integration and possibly the DB layer.
+  - Gmail accounts are outside WAM's control (no enforced MFA; only the
+    app_user flag disables access). Google outage = nobody can log in.
+  - Easy Auth cannot restrict by email list: the allow-list check lives in
+    app code, so it must be tested and covered by automated tests.
+  - Confirm the role/permission needed to send ACS Email with a managed
+    identity, and that Azure SQL contained users for managed identities
+    work with the chosen driver before building on them.
+
+
+12. RESPONSES TO WAM'S QUESTIONS (changes from the original)
+------------------------------------------------------------
+Q2  Services: App Service, Front Door Standard, Azure SQL Database, Functions,
+    Communication Services Email, Key Vault, Application Insights, Storage.
+    Users sign in with Google (Gmail). Container Registry, Container Apps and
+    Entra External ID are not needed.
+Q3  Estimated spend ~$1,240-1,700/year (Tier 1, before GST); fits the grant
+    with ~15-35% headroom. Budget alerts at 50/80/100%.
+Q4/Q5  Same as the original, except resource providers to register become:
+    Microsoft.Web, Microsoft.Sql, Microsoft.Cdn, Microsoft.KeyVault,
+    Microsoft.OperationalInsights, Microsoft.Insights, Microsoft.Communication,
+    Microsoft.Storage, Microsoft.Network.
+    Also: WAM creates the Google Cloud project and OAuth client and supplies
+    the client ID/secret for Key Vault. No External ID tenant and no
+    Microsoft Graph consent are needed.
+Q6  All WAM data in Australia East; geo-backups to Australia Southeast. Note
+    ACS Email data location must be set to Australia explicitly. Only the
+    Google sign-in step happens with Google.
+
+
+13. NEXT STEPS
+--------------
+  1. WAM decides: Tier 1 (recommended) vs Tier 2; accepts custom-rules-only WAF.
+  2. Validate all prices in the Azure Pricing Calculator (Australia East, USD).
+  3. WAM creates resource groups, registers providers, creates the Google
+     OAuth client.
+  4. TCS builds Bicep modules, then the Next.js app with Easy Auth (Google),
+     app_user role checks and a plain-SQL data module using managed identity.
+  5. Build bulk-onboarding (CSV to app_user + invitation emails), approval
+     workflow and reminder Function.
+  6. Set budgets and alerts BEFORE first deployment; security review; go-live.
