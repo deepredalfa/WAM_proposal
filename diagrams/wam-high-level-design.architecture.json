@@ -1,0 +1,276 @@
+{
+  "schema_version": 1,
+  "diagram_type": "architecture",
+  "meta": {
+    "title": "WAM Mentor Log App: high-level design on Azure",
+    "locale": "en",
+    "quality_profile": "showcase",
+    "viewBox": [
+      1270,
+      580
+    ]
+  },
+  "components": [
+    {
+      "id": "users",
+      "type": "external",
+      "label": "Mentors & staff",
+      "sublabel": "Gmail accounts",
+      "pos": [
+        40,
+        250
+      ],
+      "size": [
+        160,
+        72
+      ]
+    },
+    {
+      "id": "frontdoor",
+      "type": "security",
+      "label": "Front Door Std",
+      "sublabel": "TLS + WAF custom rules",
+      "pos": [
+        270,
+        250
+      ],
+      "size": [
+        170,
+        72
+      ]
+    },
+    {
+      "id": "app",
+      "type": "backend",
+      "label": "App Service B2",
+      "sublabel": "Next.js · Node 24",
+      "brand": "node-js",
+      "pos": [
+        520,
+        250
+      ],
+      "size": [
+        170,
+        72
+      ]
+    },
+    {
+      "id": "google",
+      "type": "external",
+      "label": "Google sign-in",
+      "sublabel": "OIDC via Auth.js",
+      "brand": "google-cloud",
+      "pos": [
+        270,
+        70
+      ],
+      "size": [
+        170,
+        72
+      ]
+    },
+    {
+      "id": "keyvault",
+      "type": "security",
+      "label": "Key Vault",
+      "sublabel": "OAuth secret · session key",
+      "pos": [
+        520,
+        70
+      ],
+      "size": [
+        170,
+        72
+      ]
+    },
+    {
+      "id": "insights",
+      "type": "cloud",
+      "label": "App Insights",
+      "sublabel": "OpenTelemetry · app + jobs",
+      "pos": [
+        1040,
+        70
+      ],
+      "size": [
+        190,
+        72
+      ]
+    },
+    {
+      "id": "postgres",
+      "type": "database",
+      "label": "PostgreSQL Flexible",
+      "sublabel": "B1ms · private · Entra auth",
+      "brand": "postgresql",
+      "pos": [
+        520,
+        430
+      ],
+      "size": [
+        170,
+        72
+      ]
+    },
+    {
+      "id": "acs",
+      "type": "cloud",
+      "label": "ACS Email",
+      "sublabel": "Invites + reminders",
+      "pos": [
+        1040,
+        250
+      ],
+      "size": [
+        190,
+        72
+      ]
+    },
+    {
+      "id": "functions",
+      "type": "backend",
+      "label": "Functions Flex",
+      "sublabel": "Timer jobs",
+      "pos": [
+        780,
+        430
+      ],
+      "size": [
+        170,
+        72
+      ]
+    },
+    {
+      "id": "cicd",
+      "type": "external",
+      "label": "GitHub Actions",
+      "sublabel": "OIDC to Azure",
+      "brand": "github-actions",
+      "pos": [
+        270,
+        430
+      ],
+      "size": [
+        170,
+        72
+      ]
+    }
+  ],
+  "boundaries": [
+    {
+      "kind": "region",
+      "label": "Azure · Australia East",
+      "wraps": [
+        "app",
+        "keyvault",
+        "insights",
+        "postgres",
+        "acs",
+        "functions"
+      ],
+      "pad": 24
+    }
+  ],
+  "connections": [
+    {
+      "id": "users-to-fd",
+      "from": "users",
+      "to": "frontdoor",
+      "label": "HTTPS",
+      "variant": "emphasis"
+    },
+    {
+      "id": "fd-to-app",
+      "from": "frontdoor",
+      "to": "app",
+      "label": "FDID only",
+      "variant": "emphasis"
+    },
+    {
+      "id": "app-to-google",
+      "from": "app",
+      "to": "google",
+      "label": "OIDC",
+      "fromSide": "top",
+      "toSide": "right"
+    },
+    {
+      "id": "app-to-kv",
+      "from": "app",
+      "to": "keyvault",
+      "label": "KV refs",
+      "labelDx": 14
+    },
+    {
+      "id": "app-to-pg",
+      "from": "app",
+      "to": "postgres",
+      "label": "SQL · MI token",
+      "variant": "emphasis",
+      "labelAt": [
+        605,
+        376
+      ]
+    },
+    {
+      "id": "app-to-acs",
+      "from": "app",
+      "to": "acs",
+      "label": "send mail"
+    },
+    {
+      "id": "fn-to-pg",
+      "from": "functions",
+      "to": "postgres",
+      "label": "job SQL"
+    },
+    {
+      "id": "fn-to-acs",
+      "from": "functions",
+      "to": "acs",
+      "label": "reminders"
+    },
+    {
+      "id": "cicd-to-pg",
+      "from": "cicd",
+      "to": "postgres",
+      "label": "migrations",
+      "variant": "dashed"
+    },
+    {
+      "id": "cicd-to-fn",
+      "from": "cicd",
+      "to": "functions",
+      "label": "deploy",
+      "variant": "dashed",
+      "fromSide": "bottom",
+      "toSide": "bottom"
+    }
+  ],
+  "cards": [
+    {
+      "dot": "emerald",
+      "title": "No stored passwords",
+      "items": [
+        "Users sign in with Google; app_user allow-list",
+        "Managed identities for PostgreSQL, ACS and Key Vault"
+      ]
+    },
+    {
+      "dot": "cyan",
+      "title": "Data stays in Australia",
+      "items": [
+        "Australia East; geo-backup to Australia Southeast",
+        "Dev and Prod in separate resource groups"
+      ]
+    },
+    {
+      "dot": "amber",
+      "title": "Cost ~$115–158 / month",
+      "items": [
+        "About $1,380–1,900 a year before GST",
+        "Within the $2,000/year grant except high case + GST"
+      ]
+    }
+  ]
+}
