@@ -1,310 +1,233 @@
-WAM MENTOR LOG APP - AZURE HOSTING RECOMMENDATION
-=================================================
-Prepared: 20 Nov 2026
-Funding: USD $2,000/year Microsoft Azure nonprofit grant (first-party Azure services only)
-Note: Costs are approximate USD list prices for Australia East. Verify in the Azure Pricing Calculator.
+# WAM Mentor Log App: Solution Approach and Cost Projection Analysis
+---
+***Prepared By:***
+Alfred Johnson,
+Lead Azure Data Engineer,
+Tata Consultancy Services
 
 
-1. PROBLEM
-----------
-WAM needs a responsive web app for mentor logs that:
-  - Is hosted in Azure, in an Australian region, within the $2,000/year grant
-  - Is secure (WAF, private networking, least-privilege access)
-  - Needs little ongoing maintenance
-  - Is portable, so it can be redeployed outside Azure if needed
+## 1. Purpose of the document
+
+This document provides the solution approach and cost projection analysis for the WAM Mentor Log App.
+
+The WAM Mentor Log App is a cloud-native web portal built on Azure managed services and open-source technologies. Azure provides hosting, security, networking, monitoring, and operational management, while open-source components such as PostgreSQL, Node.js, Next.js and OpenID Connect support the application, data, and authentication layers.
+
+This document outlines the proposed architecture and estimates the Azure infrastructure costs required to deploy and operate the solution.
 
 
-2. RECOMMENDED ARCHITECTURE (CONTAINER-FIRST)
----------------------------------------------
-Users
-  -> Azure Front Door Standard (TLS, custom domain, rate-limit/geo custom rules)
-  -> WAF container (NGINX + OWASP Core Rule Set) on Azure Container Apps
-  -> Web/API container (Next.js, standalone build) on Azure Container Apps
-  -> Azure Database for PostgreSQL Flexible Server (private VNet access)
+Three rules shape the solution:
 
-Supporting services:
-  - Azure Container Registry (Basic) - container images
-  - Azure Key Vault - secrets
-  - Log Analytics + Application Insights - logs, metrics, alerts
-  - Microsoft Entra External ID - mentor/mentee sign-in (standard OIDC)
-  - Container Apps Jobs - DB migrations, scheduled reminder emails
+1. **Users sign in with their Gmail (Google) account.** There is no Entra External ID tenant and the app never sees or stores a user password.
+2. **The app itself authenticates to Azure with managed identities only.** There are no connection-string passwords, SMTP passwords or storage keys.
+3. **Key Vault holds no user passwords and no database password.** It holds only two application secrets: the Google OAuth client secret and the session-signing key (Section 5).
 
-Region: Australia East (Sydney). Backups geo-redundant to Australia Southeast.
+| Layer | Open-source technology | Azure service that runs or hosts it |
+|---|---|---|
+| Database | PostgreSQL | Azure Database for PostgreSQL Flexible Server |
+| App framework | Next.js on Node.js | Azure App Service (Linux) |
+| Data access | `node-postgres` (`pg`) with plain, parameterised SQL. **No ORM.** | (in app code) |
+| Schema migrations | `node-pg-migrate` (plain SQL migration files) | Run from the CI pipeline |
+| Background jobs | Azure Functions runtime (open source), timer trigger | Azure Functions (Consumption plan) |
+| Authentication | Auth.js with the Google provider (OpenID Connect) | Google sign-in; no Azure identity service for end users |
+| Email | Azure Communication Services Email API | Azure Communication Services Email |
+| Telemetry | OpenTelemetry | Application Insights / Log Analytics |
+| Infrastructure as code | OpenTofu or Terraform | Azure Resource Manager |
+| CI/CD | GitHub Actions | Azure via OIDC federation |
 
+Design choices:
 
-3. COMPONENT PLAN
------------------
-Component                 | Container?            | On Azure                       | Elsewhere
---------------------------|-----------------------|--------------------------------|---------------------------
-Web + API (Next.js)       | Yes                   | Container App                  | Any Docker host / K8s
-DB migrations             | Yes                   | Container Apps Job             | docker compose run
-Reminder emails (SMTP)    | Yes                   | Scheduled Container Apps Job   | cron container
-WAF (NGINX + OWASP CRS)   | Yes                   | Container App in front of web  | Same image
-Database (PostgreSQL)     | Dev only              | PostgreSQL Flexible Server     | RDS / Cloud SQL / container
-Authentication            | Optional (Keycloak)   | Entra External ID via OIDC     | Swap OIDC provider in config
+- **PostgreSQL stays the database.** Managed backups, patching and point-in-time restore, and portable (`pg_dump` / restore anywhere).
+- **No ORM.** The app uses `pg` with parameterised queries (`$1, $2, ...`) kept in one small data-access module. Migrations are versioned `.sql` files. This means less abstraction and fewer dependencies. The trade-off is that developers write and review SQL by hand, and type safety is up to the team (for example a thin typed wrapper or zod validation on results).
+- **App Service instead of Container Apps.** No images, registry or WAF container to patch, and it costs less. App Service can still run a Docker image later.
+- **Scheduled jobs in Azure Functions.** One timer-triggered function sends reminder emails, overdue-log digests and "awaiting approval" notices. It uses its own managed identity with limited database rights.
+- **Standard protocols at the edge.** Sign-in is OIDC. The small `@azure/identity` library is the only Azure-specific code, used to get managed-identity tokens for PostgreSQL and Communication Services.
 
-Why the database is not containerised in production:
-  - Container Apps are designed for stateless workloads
-  - Postgres on network file storage performs poorly and risks corruption
-  - Managed Postgres gives automated backups, patching and point-in-time restore
-  - Portability is kept: it is standard PostgreSQL (pg_dump / restore anywhere)
+---
 
+## 2. Architecture
 
-4. PORTABILITY PRINCIPLES
--------------------------
-  - One docker-compose.yml runs the full stack locally or on any VM
-  - Terraform (not Bicep) for Azure infrastructure
-  - All configuration via environment variables; no Azure SDKs in app code
-  - Standard OCI images (ACR, or GitHub Container Registry for neutrality)
-  - Database access via an ORM (Prisma/Drizzle); no vendor-specific SQL
-  - Auth via a standard OIDC library (Auth.js), not platform built-in auth
-  - Emails sent from app code via SMTP/API, not Logic Apps
+```
+ Mentees / Mentors / Approvers / Admins (Gmail accounts)
+              |
+              v
+   Azure Front Door Standard  (TLS, custom domain, WAF custom rules)
+              |   only AzureFrontDoor.Backend + X-Azure-FDID allowed
+              v
+   Azure App Service (Linux, Node 20)          Azure Functions (timer)
+   Next.js web + API, Auth.js (Google)         reminder + digest jobs
+   system-assigned managed identity            system-assigned managed identity
+       |          |             |    \               |            |
+       | OIDC     | token via   |     \ Key Vault    | token      | token
+       v          v managed id  v      v reference   v            v
+    Google     ACS Email      App Insights   Key Vault        PostgreSQL Flexible Server
+   (sign-in)   (send mail)    /Log Analytics (Google client   (private VNet access,
+                                              secret +        Entra token auth, no password,
+                                              session key)    geo-redundant backup)
+```
 
+Region: **Australia East (Sydney)**. Database backups are geo-redundant to Australia Southeast (Melbourne). All WAM data (users, logs, audit trail) lives in Australia. Only the sign-in handshake (Google account authentication) happens with Google.
 
-5. NON-FUNCTIONAL REQUIREMENTS
-------------------------------
-5.1 Security / WAF
-  - WAF container with OWASP Core Rule Set (avoids Front Door Premium ~$330/month)
-  - Front Door Standard custom rules: rate limiting, geo-filter (Australia), bot blocking
-  - Container Apps ingress restricted to the AzureFrontDoor.Backend service tag
-    and validated X-Azure-FDID header (prevents bypassing Front Door)
-  - Images scanned in CI (Trivy); containers run as non-root
+Environments: **Dev** and **Prod** as separate apps and separate PostgreSQL servers, in separate resource groups, one subscription. Each environment has its own managed identities and its own Google OAuth client. Prod deployments need manual approval.
 
-5.2 Load balancing and scaling
-  - Built-in Container Apps ingress load-balances across replicas
-  - HTTP scale rule (e.g. 50 concurrent requests per replica), min 1 / max 5
-  - Multiple revisions mode: blue/green deployment, traffic split, instant rollback
-  - Liveness/readiness probes on /api/health
+---
 
-5.3 Networking
-  - Container Apps environment (workload profiles, consumption) in a dedicated VNet subnet
-  - PostgreSQL with private VNet access, public access disabled, private DNS
-  - Optional private endpoints for Key Vault / ACR (~$7/month each)
+## 3. Users, roles and approval workflow
 
-5.4 Identity and secrets
-  - User-assigned managed identity for image pulls and Key Vault access
-  - Key Vault references for Container Apps secrets; nothing in images or pipelines
-  - Postgres Entra authentication via managed identity (no DB password)
+Roles live in the `app_user` table (email, role, status). Next.js middleware checks the role on every request.
 
-5.5 RBAC
-  Who                          | Role                                              | Scope
-  -----------------------------|---------------------------------------------------|---------------------
-  WAM admins                   | Owner                                             | Subscription
-  TCS developers (guests)      | Contributor                                       | Resource group
-  TCS lead                     | RBAC Administrator, limited by conditions to      | Resource group
-                               | AcrPull and Key Vault Secrets User                |
-  GitHub Actions (OIDC,        | Container Apps Contributor + AcrPush              | Resource group / ACR
-  no stored secrets)           |                                                   |
-  App managed identity         | AcrPull, Key Vault Secrets User                   | ACR, Key Vault
-  Support / auditors           | Reader, Cost Management Reader                    | Resource group
-  Postgres: Entra group as DB admin; app role limited to its own schema.
+| Role | Can do |
+|---|---|
+| **Mentor** | Create and edit own log entries, submit them for approval |
+| **Approver** (separate role, as WAM requires) | Review, approve or reject (with comment) the logs of assigned mentors; cannot approve own entries |
+| **Admin** (WAM staff) | Manage users, assignments, reports, system settings |
 
-5.6 CI/CD
-  1. Terraform provisions all infrastructure
-  2. Multi-stage Dockerfile (node:alpine, non-root, Next.js standalone)
-  3. GitHub Actions: OIDC login -> build -> Trivy scan -> push to ACR (git SHA tag)
-     -> run migration job -> deploy new revision -> shift traffic
-  4. Dev and Prod as separate Container Apps; manual approval gate for Prod
+Workflow: `Draft -> Submitted -> Approved | Rejected (with comment) -> Resubmitted`. Every transition is written to an append-only audit table (who, when, from state, to state). A database constraint blocks self-approval.
 
-5.7 Monitoring, backup and DR
-  - OpenTelemetry to Application Insights; Log Analytics daily cap (~1 GB)
-  - Alerts: 5xx rate, replica restarts, DB CPU/storage, budget at 50/80/100%
-  - Postgres backups 7-35 days, geo-redundant to Australia Southeast
+**Sign-in rules (enforced in the Auth.js sign-in callback):**
 
+1. Google must return `email_verified = true`.
+2. The email must match an `app_user` row with status `active`. Unknown Gmail accounts are rejected, so being able to log in with Google is not enough.
+3. Sessions are short-lived, signed with the Key Vault session key, and use secure, HTTP-only, same-site cookies.
 
-6. ESTIMATED MONTHLY COST (USD)
--------------------------------
-  Container App - web (1 replica, 0.5 vCPU / 1 GiB)   $20-30
-  Container App - WAF                                 $10-15
-  PostgreSQL Flexible Server B1ms + 32 GB             $15-20
-  Front Door Standard                                 $35-45
-  Container Registry Basic                            $5
-  Log Analytics, Key Vault, other                     $5-10
-  ----------------------------------------------------------
-  Total                                   ~$90-125/month (~$1,100-1,500/year)
+**Onboarding mentors:**
 
-  Within the $2,000/year grant. Cost levers if needed:
-  - Drop Front Door; use Container Apps managed certificate + WAF container (saves ~$35-45)
-  - Scale web to min 0 replicas (cheaper, but cold starts)
+1. An admin uploads a CSV of mentor Gmail addresses (or adds them one at a time) on an admin page. Rows are inserted into `app_user` with a role.
+2. The app sends an invitation email through Communication Services with the app link.
+3. The mentor clicks "Sign in with Google", the app matches the verified email, and the first-login screen shows a short guide.
+4. Mentors who leave are set to `disabled` by an admin.
 
+**Limits of Gmail sign-in:** WAM cannot enforce 2-step verification on personal Gmail accounts, cannot see whether an account was compromised, and cannot force a Google password reset. Mitigations: invite-only access, short sessions, the audit trail, and encouraging mentors to turn on Google 2-Step Verification in the welcome email. Google Workspace for Nonprofits accounts would give WAM more control if it ever wants it.
 
-7. RESPONSES TO WAM'S QUESTIONS
--------------------------------
-Q1. Email address for Azure access invitation
-    Individual TCS corporate emails for each developer (no shared or personal
-    accounts). MFA enforced on guest accounts.
+---
 
-Q2. Proposed Azure services and hosting architecture
-    See Sections 2-5: Container Apps (web, WAF, jobs), PostgreSQL Flexible Server,
-    Front Door Standard, Container Registry, Key Vault, Application Insights,
-    Entra External ID.
+## 4. Security
 
-Q3. Costs outside the $2,000 grant
-    - Estimated usage (~$1,100-1,500/year) fits within the grant
-    - Grant does NOT cover Marketplace/third-party offers, reserved instances or
-      support plans; unused credit does not roll over; subscription moves to
-      pay-as-you-go once credit is exhausted
-    - Possible non-Azure costs: custom domain, third-party email service
-    - Recommend budget alerts so WAM's card is never charged unexpectedly
+### Identity and secrets model
 
-Q4. Is Contributor on a dedicated resource group sufficient?
-    Mostly yes. Contributor cannot assign roles, which are needed for managed
-    identity (ACR, Key Vault) and the CI/CD identity. Either WAM performs these
-    role assignments, or grants RBAC Administrator limited by conditions to
-    specific roles on the resource group only.
+| Access | Method | Stored password? |
+|---|---|---|
+| End user to app | Google OIDC sign-in plus `app_user` allow-list | No (Google holds the password) |
+| App Service to PostgreSQL | Managed identity, Entra access token used as the password at connect time | No |
+| Functions to PostgreSQL | Its own managed identity, limited role | No |
+| App / Functions to Communication Services | Managed-identity token | No |
+| App Service to Key Vault | Managed identity, Key Vault references | No |
+| GitHub Actions to Azure | OIDC federated credential | No |
+| CI migration step to PostgreSQL | Federated identity with schema-owner rights | No |
+| **Key Vault contents** | Google OAuth client secret, session-signing key | These are application secrets, not user passwords |
 
-Q5. Additional permissions or administrative access
-    - WAM to register resource providers at subscription level
-      (Microsoft.App, Microsoft.DBforPostgreSQL, Microsoft.ContainerRegistry,
-      Microsoft.Cdn, Microsoft.KeyVault, Microsoft.OperationalInsights)
-    - App registrations in Entra (WAM creates, or grants Application Developer)
-    - WAM to create the Entra External ID tenant and invite TCS
-    - Cost Management Reader for cost visibility
-    - No subscription Owner access required; WAM keeps full admin oversight
+The Google client secret is the one unavoidable shared secret in this design. It is rotated through Key Vault and Google Cloud console.
 
-Q6. Can the application and database be hosted in an Australian region?
-    Yes. All resources in Australia East (Sydney), backups geo-redundant to
-    Australia Southeast (Melbourne). Entra External ID tenant location set to
-    Australia so user data remains onshore.
+### Controls
 
+- **Edge:** Front Door Standard WAF **custom rules only**: rate limiting, geo-filter (Australia), IP rules.
+  - Standard has **no Microsoft-managed OWASP rule set**. Front Door Premium (about $330/month base) does, but it is far over budget.
+  - Bot protection is also, as far as the author knows, Premium-only. Verify, because `WAM-requirement.txt` lists it under Standard.
+- **Bypass protection:** App Service access restrictions allow only the `AzureFrontDoor.Backend` service tag plus a matching `X-Azure-FDID` header. The SCM/Kudu site is restricted or disabled.
+- **Application-level mitigations** (stand in for signature-based WAF rules): parameterised queries only (no string-built SQL; enforce with a lint rule and code review), React output encoding, strict Content-Security-Policy, schema validation of all input (for example zod), CSRF protection, and OAuth `state`/PKCE (Auth.js default).
+- **Database:** private access only (public access disabled), TLS enforced, Entra authentication only, app role limited to DML on its own schema (no DDL), reminder job role limited to the tables it needs. Migrations run under a separate CI identity.
+- **Key Vault:** RBAC mode, soft delete and purge protection.
+- **Transport and platform:** HTTPS only, TLS 1.2+, FTP disabled.
+- **Supply chain:** Dependabot and CodeQL in CI.
 
-8. NEXT STEPS
--------------
-  1. WAM confirms responses above and creates resource group + guest invitations
-  2. WAM registers resource providers and creates External ID tenant
-  3. TCS builds web Dockerfile and docker-compose stack (local)
-  4. TCS adds WAF container, then jobs (migrations, reminders)
-  5. TCS provisions Azure via Terraform and sets up GitHub Actions
-  6. Security review, budget alerts, go-live
+### RBAC (Azure resources)
 
+| Who | Role | Scope |
+|---|---|---|
+| WAM admins | Owner | Subscription |
+| TCS developers (guests, MFA enforced) | Contributor | Resource group |
+| TCS lead | RBAC Administrator, limited by conditions to Key Vault Secrets User and Website Contributor | Resource group |
+| GitHub Actions (OIDC) | Website Contributor | Resource group |
+| App Service managed identity | Key Vault Secrets User; PostgreSQL role for the app; permission to send on Communication Services | Key Vault, database, ACS |
+| Functions managed identity | PostgreSQL job role; permission to send on Communication Services | Database, ACS |
+| Support / auditors | Reader, Cost Management Reader | Resource group |
 
-V's Proposal
-=================
+---
 
+## 5. CI/CD
 
-Thank you for the detailed discussion and for walking us through the current mentor logging process.
- 
-To ensure we have a common understanding across both teams, I have summarised below the agreed scope, expected solution capabilities, key boundaries and information still required to progress the design.
- 
-1. Agreed objective
-The solution will replace the current Word and email-based mentor logging process with a secure, mobile-friendly digital experience.
-The primary objectives are to:
-•	Make mentor logging quicker and easier
-•	Enable mentors to submit information after each mentoring interaction rather than waiting until month-end
-•	Improve the timeliness and consistency of information received by Coordinators
-•	Enable earlier identification of non-urgent support or follow-up requirements
-•	Reduce manual administration for mentors and Coordinators
-•	Provide basic visibility of mentor activity and log submissions
- 
-2. Confirmed solution scope
-Mentor experience
-The solution will enable mentors to:
-•	Register and securely access the solution using their personal email
-•	Complete the standard mentor-log form digitally
-•	Save an incomplete log as a draft and return to it later
-•	Submit a separate log after each mentoring interaction
-•	View confirmation that the log has been submitted
-•	Access previously submitted logs, subject to the agreed retention period
-•	Request a non-urgent follow-up call from their Coordinator
-•	Receive relevant WAM reminders, communications and resource information
-Coordinator experience
-The solution will enable Coordinators to:
-•	Access logs submitted by their assigned mentors
-•	Receive an email notification when a new log or non-urgent follow-up request is submitted
-•	Review submitted information before it is retained in Apricot
-•	Identify outstanding logs, support requests and required follow-up
-•	View basic mentor activity information, including submission frequency and timeliness
-•	Send relevant reminders and communications to mentors
-Mentor-log information
-The digital form will be based on WAM’s existing standard mentor-log template and will capture information such as:
-•	Participant first name and surname initial
-•	Mentor name
-•	Interaction and submission dates
-•	Interaction type
-•	Brief description of activities and observations
-•	Identified concerns and actions taken
-•	Follow-up requirements
-•	Mentor wellbeing or stress indicator
-•	Request for a Coordinator follow-up call
- 
-3. Apricot and process boundary
-•	Apricot will remain WAM’s long-term system of record.
-•	The new solution will remain separate from Apricot.
-•	Coordinators will review submitted mentor logs before uploading the appropriate record into Apricot.
-•	Direct integration with Apricot is not currently required.
-•	Any clarification or correction between a mentor and Coordinator will continue through WAM’s existing communication channels, such as phone, text or email.
-•	The mentor only needs confirmation that the log has been submitted. Visibility of the subsequent Apricot upload is not required.
- 
-4. Notifications and urgent matters
-•	Routine system notifications, including new submissions and non-urgent follow-up requests, can be sent by email.
-•	The solution may also support WAM reminders and communications for supervision meetings, professional-development sessions and similar activities.
-•	The solution will not be used as an emergency or crisis-reporting channel.
-•	Urgent or safeguarding matters will continue to follow WAM’s existing phone, emergency and critical-incident procedures.
-•	Appropriate guidance should be displayed within the solution to make this distinction clear to mentors.
- 
-5. User and relationship model
-•	A mentor will generally have one active participant relationship.
-•	Each mentor will have an assigned Coordinator.
-•	A Coordinator may support multiple mentors.
-•	Access to participant-related information will be limited according to the user’s role and active mentoring relationship.
-•	Participant identification within the solution will be minimised, using the participant’s first name and surname initial where appropriate.
- 
-6. Reporting scope
-The solution will provide basic operational visibility, including:
-•	Number of mentor interactions and logs submitted
-•	Submission frequency and timeliness
-•	Mentor-level activity
-•	Outstanding or missing logs
-•	Non-urgent support requests
-•	Follow-up actions identified through submitted logs
-Broader historical and organisational reporting will continue to be supported through Apricot.
- 
-7. Security and data principles
-The solution design will consider:
-•	Australian data hosting, where required
-•	Encryption of data in transit and at rest
-•	Multi-factor authentication
-•	Separate permissions for mentors, Coordinators and administrators
-•	Minimum necessary participant information
-•	Audit history for log submission and Coordinator review
-•	Automated backup
-•	Defined retention and deletion controls
-•	Relevant Australian privacy and safeguarding requirements
- 
-8. Information and decisions required from WAM
-To finalise the solution design, WAM’s support is required for the following genuinely open items:
-Microsoft environment
-•	Current Microsoft 365 and Power Platform licensing details
-•	Confirmation of any existing Azure subscription or Power Platform environment
-•	Contact for the person or provider responsible for administering WAM’s Microsoft environment
-Registration and access administration
-•	Final process for inviting, verifying and approving mentors
-•	Final multi-factor authentication expectations
-•	WAM owner responsible for activating, updating, pausing and removing user access
-Relationship administration
-•	How mentor-to-participant and mentor-to-Coordinator assignments will initially be provided
-•	WAM owner responsible for maintaining assignment changes, pauses and closures
-Review and correction process
-•	Whether a mentor can edit a submitted log
-•	How corrections or clarification requests should be handled after Coordinator review
-•	Whether Coordinator review must be formally recorded in the solution
-Retention and deletion
-•	Final retention period for submitted logs within the solution
-•	Whether deletion should be triggered by successful Apricot upload, completion of the mentoring relationship or a defined period
-•	Whether notification is required before a record is deleted
-Governance and ownership
-•	WAM contact responsible for formally confirming privacy, safeguarding, audit and data-hosting requirements
-•	WAM business owner for the solution
-•	Ongoing technical support and maintenance model after handover
-•	WAM representatives who will participate in solution validation and final acceptance
- 
-9. Next steps
-Once the pending inputs are available, the next activities will be to:
-•	Confirm the detailed user journeys and business rules
-•	Finalise the role and access model
-•	Define the application data model and workflows
-•	Validate the Microsoft environment and licensing position
-•	Confirm the solution architecture and implementation approach
-•	Finalise delivery roles, dependencies, risks and acceptance criteria
+1. OpenTofu/Terraform provisions the infrastructure (plan on pull request, manual apply approval for Prod).
+2. GitHub Actions logs in with OIDC, builds the Next.js standalone bundle, runs tests, Dependabot and CodeQL.
+3. Deploys to Dev, then waits for approval before Prod.
+4. Runs `node-pg-migrate` as a pipeline step under the migration identity before the new version starts. Migrations must be backward compatible so a rollback is safe.
+5. Deploys the Functions app.
+6. Health-checks `/api/health`. On the lean tier a failed check triggers a redeploy of the last good version. With deployment slots (higher tier) it swaps back instantly.
 
+---
 
+## 6. Monthly cost estimate (USD, Australia East, approximate)
+
+**Assumptions:** about 100 to 300 active users; up to a few hundred log entries a day; fewer than 20 GB web egress a month; fewer than 5,000 emails a month; database under 5 GB; 24x7 Prod; Dev PostgreSQL stopped outside working hours; no reserved instances (the grant does not cover them).
+
+### Recommended Azure Services
+
+Prod on App Service B2, Dev on B1, no deployment slots.
+
+| Item | Cost Projection (Low) per month in USD | Cost Projection (High) per month in USD |
+|---|---:|---:|
+| App Service plan B2 Linux (2 vCPU, 3.5 GB): Prod | 28 | 32 |
+| App Service plan B1 Linux: Dev | 13 | 16 |
+| Front Door Standard (base about $35 plus requests/egress), WAF custom rules | 38 | 48 |
+| PostgreSQL Flexible Server B1ms, 32 GB, geo-redundant backup: Prod | 22 | 28 |
+| PostgreSQL Flexible Server B1ms, 32 GB: Dev (stopped off-hours; storage still billed) | 8 | 12 |
+| Azure Functions Consumption (timer jobs; free monthly grant) | 0 | 1 |
+| Storage account for Functions | 1 | 3 |
+| Private DNS zone | 1 | 1 |
+| Azure Communication Services Email (about $0.25 per 1,000) | 1 | 3 |
+| Key Vault Standard (two secrets, few operations) | 1 | 1 |
+| Application Insights / Log Analytics (5 GB/month free; daily cap) | 0 | 8 |
+| Azure Monitor alert rules | 1 | 3 |
+| Azure DNS zone (optional) | 1 | 2 |
+| Google sign-in, managed identities, Defender free tier | 0 | 0 |
+| **Total per month** | **about 115** | **about 158** |
+| **Total per year** | **about 1,380** | **about 1,900** |
+
+Mid-point: about **$137/month, $1,640/year**. With 10% GST: about $1,800/year (the high case with GST would exceed the grant). Headroom against the grant before GST: roughly 5% to 30%.
+
+---
+
+## 8. Cost levers
+
+- **Host Dev as a second app on the Prod plan** (saves $13 to 16, but shares CPU and memory with Prod).
+- **Prod on B1** if Node memory stays under about 1.5 GB (saves about $15).
+- **Locally redundant backup on Prod** if WAM accepts a lower disaster-recovery level (small saving).
+- **Drop Front Door** and use App Service managed certificates plus IP restrictions (saves about $40, but loses the WAF and rate limiting). Not recommended.
+- **Run the reminder job inside the app** instead of Functions (saves $1 to 4 and one resource, but needs single-instance care so the job does not run twice).
+- Reserved instances and savings plans are **not** covered by the grant.
+
+---
+
+## 9. Costs and conditions outside the grant
+
+- Marketplace/third-party offers, reserved instances and support plans are excluded. Keep paid Defender plans off.
+- **Google Cloud project for the OAuth client:** free. Needs a WAM-owned Google account, an OAuth consent screen set to "External" and published to production. It requests only the `openid`, `email` and `profile` scopes, which do not need Google's sensitive-scope verification, but the branding and privacy-policy URL must be provided.
+- Log Analytics ingestion over the free 5 GB costs about $4 to 5/GB; the daily cap limits this.
+- Front Door egress is about $0.15 to 0.20/GB. File attachments, if added later, would raise this and need Blob storage with size limits.
+- Credit does not roll over. When it runs out the subscription moves to pay-as-you-go. Set budget alerts **before** the first deployment.
+
+---
+
+## 10. Risks and open items
+
+1. **No signature-based WAF:**  Mitigated at application level; document in the security review. Hand-written SQL makes the parameterised-query rule more important: enforce it in code review and lint.
+2. **Gmail accounts are outside WAM's control** (no enforced MFA, no central disable besides the `app_user` flag). See Section 4.
+3. **Google dependency:** if Google sign-in is unavailable, nobody can log in. There is no fallback login by design.
+4. **Managed-identity database login:** the Entra token for PostgreSQL expires (about 1 hour). The `pg` pool must fetch a fresh token for each new connection (password callback). Test this early.
+5. **Communication Services with managed identity:** confirm the exact role needed to send email with an Entra token before relying on it.
+6. **Basic-tier App Service** has no slots or autoscale; a bad deploy means a short outage. Acceptable for a non-critical log tool.
+7. **Burstable PostgreSQL (B-series)** can throttle under sustained load. Fine for this scale; resize to B2s (about +$25 per month) if needed.
+8. **Price accuracy:** all figures are unverified estimates. Re-run in the Azure Pricing Calculator.
+
+---
+
+## 11. Answers to WAM's questions under this design
+
+| # | Answer |
+|---|---|
+| Q1 Email for Azure access | Individual TCS corporate emails for each developer (no shared or personal accounts), MFA enforced on guest accounts. |
+| Q2 Services | Front Door Standard, App Service, Functions, PostgreSQL Flexible Server, Key Vault, Application Insights/Log Analytics, Communication Services Email, VNet/Private DNS, Storage. No Container Apps, Container Registry or Entra External ID. End users sign in with Google. |
+| Q3 Costs beyond grant | Estimated about $1,380 to 1,900/year (Tier 1), within the grant with modest headroom before GST. Exclusions listed in Section 9. |
+| Q4 Contributor sufficiency | Mostly. Contributor cannot create role assignments (managed identity to Key Vault and Communication Services, CI identity). WAM either does these, or grants RBAC Administrator limited by conditions. The PostgreSQL Entra admin must also be set for each server. |
+| Q5 Extra permissions | WAM registers resource providers: `Microsoft.Web`, `Microsoft.DBforPostgreSQL`, `Microsoft.Cdn`, `Microsoft.KeyVault`, `Microsoft.OperationalInsights`, `Microsoft.Insights`, `Microsoft.Communication`, `Microsoft.Storage`, `Microsoft.Network`. WAM (not TCS) owns the Google Cloud project and OAuth client and supplies the client ID and secret for Key Vault. No Entra External ID tenant or Microsoft Graph consent is needed. |
+| Q6 Australian hosting | Yes for all WAM data: App Service, Functions, PostgreSQL and Key Vault in Australia East, backups to Australia Southeast, Communication Services data location set to Australia. Only the Google sign-in step happens with Google. |
+
+---
