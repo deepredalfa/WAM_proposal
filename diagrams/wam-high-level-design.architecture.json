@@ -84,20 +84,6 @@
       ]
     },
     {
-      "id": "insights",
-      "type": "cloud",
-      "label": "App Insights",
-      "sublabel": "OpenTelemetry · app + jobs",
-      "pos": [
-        1040,
-        70
-      ],
-      "size": [
-        190,
-        72
-      ]
-    },
-    {
       "id": "postgres",
       "type": "database",
       "label": "PostgreSQL Flexible",
@@ -139,21 +125,6 @@
         170,
         72
       ]
-    },
-    {
-      "id": "cicd",
-      "type": "external",
-      "label": "GitHub Actions",
-      "sublabel": "OIDC to Azure",
-      "brand": "github-actions",
-      "pos": [
-        270,
-        430
-      ],
-      "size": [
-        170,
-        72
-      ]
     }
   ],
   "boundaries": [
@@ -163,7 +134,6 @@
       "wraps": [
         "app",
         "keyvault",
-        "insights",
         "postgres",
         "acs",
         "functions"
@@ -229,22 +199,6 @@
       "from": "functions",
       "to": "acs",
       "label": "reminders"
-    },
-    {
-      "id": "cicd-to-pg",
-      "from": "cicd",
-      "to": "postgres",
-      "label": "migrations",
-      "variant": "dashed"
-    },
-    {
-      "id": "cicd-to-fn",
-      "from": "cicd",
-      "to": "functions",
-      "label": "deploy",
-      "variant": "dashed",
-      "fromSide": "bottom",
-      "toSide": "bottom"
     }
   ],
   "cards": [
