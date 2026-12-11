@@ -1,0 +1,182 @@
+{
+  "schema_version": 2,
+  "diagram_type": "workflow",
+  "meta": {
+    "title": "Scenario 2: A supervisor reviews and approves entries",
+    "locale": "en",
+    "quality_profile": "showcase",
+    "legend": {
+      "mode": "hidden"
+    }
+  },
+  "lanes": [
+    {
+      "id": "supervisor",
+      "label": "Supervisor"
+    },
+    {
+      "id": "portal",
+      "label": "WAM Log portal (App Service)"
+    },
+    {
+      "id": "database",
+      "label": "Azure PostgreSQL (wam_prod)"
+    }
+  ],
+  "mainPath": [
+    "notice",
+    "signin",
+    "rolecheck",
+    "dashboard",
+    "decide",
+    "approved"
+  ],
+  "nodes": [
+    {
+      "id": "notice",
+      "lane": "supervisor",
+      "col": 0,
+      "width": 132,
+      "type": "messagebus",
+      "label": "Email received",
+      "sublabel": "immediate or digest"
+    },
+    {
+      "id": "signin",
+      "lane": "supervisor",
+      "col": 1,
+      "width": 132,
+      "type": "external",
+      "label": "Sign in with Gmail",
+      "sublabel": "Google OIDC"
+    },
+    {
+      "id": "rolecheck",
+      "lane": "portal",
+      "col": 2,
+      "width": 132,
+      "type": "security",
+      "label": "Check role",
+      "sublabel": "Approver, server-side"
+    },
+    {
+      "id": "dashboard",
+      "lane": "portal",
+      "col": 3,
+      "width": 132,
+      "type": "frontend",
+      "label": "Dashboard",
+      "sublabel": "filter: mentor, status"
+    },
+    {
+      "id": "entries",
+      "lane": "database",
+      "col": 2,
+      "width": 132,
+      "type": "database",
+      "label": "Entries query",
+      "sublabel": "assigned mentors"
+    },
+    {
+      "id": "decide",
+      "lane": "supervisor",
+      "col": 4,
+      "width": 132,
+      "type": "backend",
+      "label": "Review entry",
+      "sublabel": "approve or reject"
+    },
+    {
+      "id": "approved",
+      "lane": "supervisor",
+      "col": 5,
+      "width": 132,
+      "type": "database",
+      "label": "Approved",
+      "sublabel": "status + audit row"
+    },
+    {
+      "id": "rejected",
+      "lane": "database",
+      "col": 5,
+      "width": 172,
+      "type": "security",
+      "label": "Rejected",
+      "sublabel": "comment; mentor resubmits"
+    }
+  ],
+  "edges": [
+    {
+      "from": "notice",
+      "to": "signin",
+      "label": "open link",
+      "variant": "emphasis"
+    },
+    {
+      "from": "signin",
+      "to": "rolecheck",
+      "variant": "emphasis"
+    },
+    {
+      "from": "rolecheck",
+      "to": "dashboard",
+      "label": "allowed",
+      "variant": "emphasis"
+    },
+    {
+      "from": "dashboard",
+      "to": "entries",
+      "label": "filtered read",
+      "variant": "dashed",
+      "role": "branch"
+    },
+    {
+      "from": "dashboard",
+      "to": "decide",
+      "label": "open entry",
+      "variant": "emphasis"
+    },
+    {
+      "from": "decide",
+      "to": "approved",
+      "label": "approve",
+      "variant": "emphasis"
+    },
+    {
+      "from": "decide",
+      "to": "rejected",
+      "label": "reject",
+      "variant": "security",
+      "role": "error"
+    }
+  ],
+  "cards": [
+    {
+      "dot": "cyan",
+      "title": "Dashboard",
+      "items": [
+        "Entries of the supervisor's assigned mentors",
+        "Filter by mentor or by status",
+        "Statuses: Submitted, Approved, Rejected"
+      ]
+    },
+    {
+      "dot": "emerald",
+      "title": "Decision rules",
+      "items": [
+        "Reject needs a comment",
+        "Supervisors cannot approve their own entries",
+        "Every decision is written to the audit table"
+      ]
+    },
+    {
+      "dot": "amber",
+      "title": "After rejection",
+      "items": [
+        "Mentor corrects the entry and resubmits",
+        "Resubmission notifies the supervisor again",
+        "The cycle repeats until approved"
+      ]
+    }
+  ]
+}

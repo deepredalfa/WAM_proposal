@@ -1,0 +1,221 @@
+{
+  "schema_version": 2,
+  "diagram_type": "workflow",
+  "meta": {
+    "title": "Scenario 1: A mentor records a log entry",
+    "locale": "en",
+    "quality_profile": "showcase",
+    "legend": {
+      "mode": "hidden"
+    }
+  },
+  "lanes": [
+    {
+      "id": "mentor",
+      "label": "Mentor"
+    },
+    {
+      "id": "portal",
+      "label": "WAM Log portal (App Service)"
+    },
+    {
+      "id": "database",
+      "label": "Azure PostgreSQL (wam_prod)"
+    },
+    {
+      "id": "email",
+      "label": "Email (Communication Services)"
+    }
+  ],
+  "mainPath": [
+    "signin",
+    "allowlist",
+    "fill",
+    "submit",
+    "store",
+    "pref",
+    "send"
+  ],
+  "nodes": [
+    {
+      "id": "signin",
+      "lane": "mentor",
+      "col": 0,
+      "type": "external",
+      "label": "Sign in with Gmail",
+      "sublabel": "Google OIDC",
+      "width": 132
+    },
+    {
+      "id": "allowlist",
+      "lane": "portal",
+      "col": 1,
+      "type": "security",
+      "label": "Check allow-list",
+      "sublabel": "active app_user",
+      "width": 132
+    },
+    {
+      "id": "reject",
+      "lane": "portal",
+      "col": 0,
+      "type": "security",
+      "label": "Access refused",
+      "sublabel": "not on allow-list",
+      "width": 132
+    },
+    {
+      "id": "fill",
+      "lane": "mentor",
+      "col": 2,
+      "type": "frontend",
+      "label": "Fill log entry",
+      "sublabel": "form fields, no files",
+      "width": 132
+    },
+    {
+      "id": "draft",
+      "lane": "database",
+      "col": 2,
+      "type": "database",
+      "label": "Save draft",
+      "sublabel": "no email sent",
+      "width": 132
+    },
+    {
+      "id": "submit",
+      "lane": "mentor",
+      "col": 3,
+      "type": "frontend",
+      "label": "Submit entry",
+      "sublabel": "for approval",
+      "width": 132
+    },
+    {
+      "id": "store",
+      "lane": "database",
+      "col": 3,
+      "type": "database",
+      "label": "Store entry",
+      "sublabel": "audit + outbox",
+      "width": 132
+    },
+    {
+      "id": "pref",
+      "lane": "portal",
+      "col": 4,
+      "type": "backend",
+      "label": "Read preference",
+      "sublabel": "supervisor setting",
+      "width": 132
+    },
+    {
+      "id": "digest",
+      "lane": "portal",
+      "col": 5,
+      "type": "backend",
+      "label": "Hold for digest",
+      "sublabel": "in-app scheduler",
+      "width": 132
+    },
+    {
+      "id": "send",
+      "lane": "email",
+      "col": 5,
+      "type": "cloud",
+      "label": "Email supervisor",
+      "sublabel": "minimal, no personal data",
+      "width": 172
+    }
+  ],
+  "edges": [
+    {
+      "from": "signin",
+      "to": "allowlist",
+      "label": "verified email",
+      "variant": "emphasis"
+    },
+    {
+      "from": "allowlist",
+      "to": "reject",
+      "label": "unknown",
+      "variant": "security",
+      "role": "error"
+    },
+    {
+      "from": "allowlist",
+      "to": "fill",
+      "label": "allowed",
+      "variant": "emphasis"
+    },
+    {
+      "from": "fill",
+      "to": "draft",
+      "label": "save",
+      "variant": "dashed",
+      "role": "branch"
+    },
+    {
+      "from": "fill",
+      "to": "submit",
+      "variant": "emphasis"
+    },
+    {
+      "from": "submit",
+      "to": "store",
+      "label": "validate",
+      "variant": "emphasis"
+    },
+    {
+      "from": "store",
+      "to": "pref",
+      "variant": "emphasis"
+    },
+    {
+      "from": "pref",
+      "to": "send",
+      "label": "immediate",
+      "variant": "emphasis"
+    },
+    {
+      "from": "pref",
+      "to": "digest",
+      "label": "daily digest",
+      "variant": "dashed",
+      "role": "branch"
+    },
+    {
+      "from": "digest",
+      "to": "send",
+      "label": "chosen hour",
+      "variant": "dashed",
+      "role": "async"
+    }
+  ],
+  "cards": [
+    {
+      "dot": "cyan",
+      "title": "Who gets in",
+      "items": [
+        "Gmail sign-in must match an active app_user",
+        "Unknown accounts are refused"
+      ]
+    },
+    {
+      "dot": "emerald",
+      "title": "Draft vs submit",
+      "items": [
+        "Saving a draft sends nothing",
+        "Submit saves entry, audit and outbox at once"
+      ]
+    },
+    {
+      "dot": "amber",
+      "title": "What the email says",
+      "items": [
+        "Entry reference, date and portal link only",
+        "No mentor name, log text or personal data"
+      ]
+    }
+  ]
+}

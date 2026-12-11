@@ -134,6 +134,8 @@ The app emails the supervisor (the assigned approver) when a mentor submits a lo
 
 ### Business scenarios
 
+Flow diagrams for both scenarios are in [`diagrams/business_flows`](diagrams/business_flows/README.md). Interactive versions: [Scenario 1](https://deepredalfa.github.io/WAM_proposal/diagrams/business_flows/scenario-1-mentor-log-entry.html), [Scenario 2](https://deepredalfa.github.io/WAM_proposal/diagrams/business_flows/scenario-2-supervisor-review.html).
+
 **Scenario 1: a mentor records a log entry**
 
 1. The mentor signs in to the WAM Log portal with their Gmail account (Google sign-in; the email must be on the `app_user` allow-list).
