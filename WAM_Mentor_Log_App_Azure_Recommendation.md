@@ -115,7 +115,7 @@ The app emails the supervisor (the assigned approver) when a mentor submits a lo
    - It retries failed immediate sends with backoff, up to a maximum number of attempts.
    - At each digest supervisor's chosen hour, it combines their pending rows into one email.
    - Sent rows older than 90 days are purged.
-7. **Content:** mentor name, submission date, number of entries and a link to the app. **The log text is not included in the email**, because recipients' Gmail mailboxes are outside Australia.
+7. **Content:** only a minimal notice. It says that a log entry was submitted for review, and gives the entry reference number, the submission date, the number of entries (for digests) and a link to the portal. **The email contains no personal or classified information**: no mentor name, no log text and no mentee details. Recipients' Gmail mailboxes are outside Australia, so the supervisor signs in to the portal to see the entry.
 
 **Sign-in rules (enforced in the Auth.js sign-in callback):**
 
@@ -131,6 +131,35 @@ The app emails the supervisor (the assigned approver) when a mentor submits a lo
 4. Mentors who leave are set to `disabled` by an admin.
 
 **Limits of Gmail sign-in:** WAM cannot enforce 2-step verification on personal Gmail accounts, cannot see whether an account was compromised, and cannot force a Google password reset. Mitigations: invite-only access, short sessions, the audit trail, and encouraging mentors to turn on Google 2-Step Verification in the welcome email. Google Workspace for Nonprofits accounts would give WAM more control if it ever wants it.
+
+### Business scenarios
+
+**Scenario 1: a mentor records a log entry**
+
+1. The mentor signs in to the WAM Log portal with their Gmail account (Google sign-in; the email must be on the `app_user` allow-list).
+2. The mentor fills in the required fields of a new log entry. File attachments are not supported; the entry is form fields only.
+3. The mentor can **save** the entry as a draft and come back to it later. Saving a draft sends no email.
+4. When the entry is complete, the mentor **submits** it for approval. The app validates the fields and stores the entry in the Azure PostgreSQL database (`wam_prod`). In the same transaction it writes the status change (`Draft -> Submitted`) to the audit table and queues a notification in the outbox.
+5. The app notifies the mentor's assigned supervisor. The supervisor's own preference decides the timing:
+   - **Immediate:** the email is sent straight after the submission.
+   - **Daily digest:** the submission is included in one summary email at the supervisor's chosen hour.
+6. The email is a minimal notice: entry reference, submission date and a link to the portal. It contains **no personal or classified information** (no mentor name, no log text).
+
+**Scenario 2: a supervisor reviews and approves entries**
+
+1. The supervisor receives the notification email (immediate or digest) and follows the link, or opens the portal directly.
+2. The supervisor signs in with their Gmail account. The app checks their role (Approver) on the server.
+3. The supervisor opens the entry and either:
+   - **approves** it (`Submitted -> Approved`), or
+   - **rejects** it with a comment explaining why (`Submitted -> Rejected`). The mentor can correct and resubmit it, which notifies the supervisor again.
+
+   Supervisors cannot approve their own entries; a database constraint blocks this. Every decision is written to the audit table with who, when and the comment.
+4. Supervisors also have a **dashboard** listing the entries of the mentors assigned to them (admins see all mentors). They can:
+   - filter by **mentor**;
+   - filter by **status**: Submitted (awaiting approval), Approved or Rejected;
+   - sort by date and open any entry to see its details and approval history.
+
+   The dashboard reads directly from PostgreSQL, using indexes on mentor, approver, status and date, so it stays fast at the expected volume (a few hundred entries a day).
 
 ---
 
@@ -278,7 +307,7 @@ Mid-point: about **$90/month, $1,080/year**. With 10% GST: about $1,188/year. He
 - Marketplace/third-party offers, reserved instances and support plans are excluded. Keep paid Defender plans off.
 - **Google Cloud project for the OAuth client:** free. Needs a WAM-owned Google account, an OAuth consent screen set to "External" and published to production. It requests only the `openid`, `email` and `profile` scopes, which do not need Google's sensitive-scope verification, but the branding and privacy-policy URL must be provided.
 - Log Analytics ingestion beyond the free 5 GB a month costs about $3.34/GB in Australia East. The daily cap limits this.
-- Front Door Standard (Australia zone) charges about $0.11/GB for data sent to users, plus about $0.08/GB from the origin to Front Door. File attachments, if added later, would raise this and need Blob storage with size limits.
+- Front Door Standard (Australia zone) charges about $0.11/GB for data sent to users, plus about $0.08/GB from the origin to Front Door. File attachments are not part of this design. Adding them later would raise this and need Blob storage with size limits.
 - Credit does not roll over. When it runs out the subscription moves to pay-as-you-go. Set budget alerts **before** the first deployment.
 - **GitHub:** Actions minutes for application deployment fit within GitHub's free monthly allowance. CodeQL code scanning on a **private** repository needs paid GitHub Code Security, which the Azure grant does not cover. Dependabot is free.
 
@@ -322,6 +351,6 @@ Mid-point: about **$90/month, $1,080/year**. With 10% GST: about $1,188/year. He
 | Q3 Costs beyond grant | Estimated about $936 to 1,224/year before GST, and about $1,030 to 1,346 with GST, within a $2,000/year grant. This assumes Dev and Prod share one B1 App Service plan and one PostgreSQL server (Section 7). Exclusions are listed in Section 8. |
 | Q4 Contributor sufficiency | Mostly. Contributor cannot create role assignments (app managed identity to Key Vault and Communication Services, the migration identity, and the GitHub deployment identity). The one-time infrastructure setup therefore needs a WAM admin (Owner) or the TCS lead with RBAC Administrator limited by conditions. The PostgreSQL Entra admin must also be set on the shared server. |
 | Q5 Extra permissions | WAM registers resource providers: `Microsoft.Web`, `Microsoft.DBforPostgreSQL`, `Microsoft.Cdn`, `Microsoft.KeyVault`, `Microsoft.OperationalInsights`, `Microsoft.Insights`, `Microsoft.Communication`, `Microsoft.Network`. WAM (not TCS) owns the Google Cloud project and OAuth client and supplies the client ID and secret for Key Vault. No Entra External ID tenant or Microsoft Graph consent is needed. |
-| Q6 Australian hosting | Yes for all WAM data: App Service, PostgreSQL and Key Vault in Australia East, backups to Australia Southeast, Communication Services data location set to Australia. Outside Australia there are only two things: the Google sign-in step, and notification emails delivered to users' Gmail mailboxes. Those emails carry no log text. |
+| Q6 Australian hosting | Yes for all WAM data: App Service, PostgreSQL and Key Vault in Australia East, backups to Australia Southeast, Communication Services data location set to Australia. Outside Australia there are only two things: the Google sign-in step, and notification emails delivered to users' Gmail mailboxes. Those emails carry no log text and no personal or classified information. |
 
 ---
