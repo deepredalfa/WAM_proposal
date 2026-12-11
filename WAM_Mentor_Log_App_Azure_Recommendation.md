@@ -39,8 +39,10 @@ Design choices:
 - **PostgreSQL stays the database.** Managed backups, patching and point-in-time restore, and portable (`pg_dump` / restore anywhere).
 - **No ORM.** The app uses `pg` with parameterised queries (`$1, $2, ...`) kept in one small data-access module. Migrations are versioned `.sql` files. This means less abstraction and fewer dependencies. The trade-off is that developers write and review SQL by hand, and type safety is up to the team (for example a thin typed wrapper or zod validation on results).
 - **App Service instead of Container Apps.** No images, registry or WAF container to patch, and it costs less. App Service can still run a Docker image later.
-- **Scheduled jobs in Azure Functions.** One timer-triggered function sends reminder emails, overdue-log digests and "awaiting approval" notices. It uses its own managed identity with limited database rights. It runs on the **Flex Consumption** plan because the classic Consumption plan has no VNet integration and so cannot reach the private PostgreSQL server. Microsoft is also retiring the Linux Consumption plan in September 2028.
+- **Scheduled jobs in Azure Functions.** One timer-triggered function runs every 5 minutes. It sends reminder emails and overdue-log digests, retries failed supervisor notifications and sends supervisor daily digests (Section 3). It uses its own managed identity with limited database rights. It runs on the **Flex Consumption** plan because the classic Consumption plan has no VNet integration and so cannot reach the private PostgreSQL server. Microsoft is also retiring the Linux Consumption plan in September 2028.
 - **Standard protocols at the edge.** Sign-in is OIDC. The small `@azure/identity` library is the only Azure-specific code, used to get managed-identity tokens for PostgreSQL and Communication Services.
+- **Shared hosting for Dev and Prod.** One App Service plan (B1) runs both the Prod and Dev apps, and one PostgreSQL server holds a separate database for each environment. This keeps the monthly cost low; the trade-offs are listed in Section 9.
+- **Reporting in PostgreSQL.** Admin reports (logs per mentor or month, approval turnaround, overdue counts) use indexed queries and a few materialized views that the timer function refreshes. No separate analytics engine is needed at this scale. DuckDB was assessed for reporting and is kept as a future option only (Section 9).
 
 ---
 
@@ -53,8 +55,9 @@ Design choices:
    Azure Front Door Standard  (TLS, custom domain, WAF custom rules)
               |   only AzureFrontDoor.Backend + X-Azure-FDID allowed
               v
-   Azure App Service (Linux, Node 24)          Azure Functions (Flex, timer)
-   Next.js web + API, Auth.js (Google)         reminder + digest jobs
+   Azure App Service B1 (Linux, Node 24)       Azure Functions (Flex, timer)
+   Next.js web + API, Auth.js (Google)         reminders, digests, mail retries
+   (Prod and Dev apps on one plan)
    system-assigned managed identity            system-assigned managed identity
        |          |             |    \               |            |
        | OIDC     | token via   |     \ Key Vault    | token      | token
@@ -62,12 +65,19 @@ Design choices:
     Google     ACS Email      App Insights   Key Vault        PostgreSQL Flexible Server
    (sign-in)   (send mail)    /Log Analytics (Google client   (private VNet access,
                                               secret +        Entra token auth, no password,
-                                              session key)    geo-redundant backup)
+                                              session key)    geo-redundant backup;
+                                                              databases wam_prod + wam_dev)
 ```
 
 Region: **Australia East (Sydney)**. Database backups are geo-redundant to Australia Southeast (Melbourne). All WAM data (users, logs, audit trail) lives in Australia. Only the sign-in handshake (Google account authentication) happens with Google.
 
-Environments: **Dev** and **Prod** as separate apps and separate PostgreSQL servers, in separate resource groups, one subscription. Each environment has its own managed identities and its own Google OAuth client. Prod deployments need manual approval. Dev is not behind Front Door, so its App Service allows only TCS and WAM IP ranges. Each environment has its own VNet, linked to the PostgreSQL private DNS zone. App Service and Functions reach the database through regional VNet integration.
+Environments: **Dev** and **Prod** run as separate apps that share infrastructure, in one resource group and one subscription:
+
+- **One App Service plan (B1 Linux) with two apps**, `wam-prod` and `wam-dev`. Dev has Always On turned off, so it unloads when idle and frees memory for Prod. Dev is not behind Front Door, so its access restrictions allow only TCS and WAM IP ranges.
+- **One PostgreSQL Flexible Server with two databases**, `wam_prod` and `wam_dev`. Both run the same migrations. `CONNECT` is revoked from `PUBLIC` on each database. Prod identities can connect only to `wam_prod`, and Dev identities only to `wam_dev`. The server-level Entra admin is limited to a WAM admin group.
+- **One VNet** with an App Service integration subnet (shared by both apps on the plan), a Functions (Flex) subnet and a link to the PostgreSQL private DNS zone.
+- Each environment keeps its own managed identities and its own Google OAuth client. Prod deployments need manual approval, and resource locks protect the Prod app and the database server.
+- **Connection budget:** B1ms allows about 50 connections. Fix the `pg` pool sizes: Prod app 10, Dev app 5, each Functions app 2 to 3, migrations 1.
 
 Runtime: **Node 24 LTS** (supported until April 2028). Node 20 reached end of life in April 2026.
 
@@ -84,6 +94,21 @@ Roles live in the `app_user` table (email, role, status). Next.js middleware che
 | **Admin** (WAM staff) | Manage users, assignments, reports, system settings |
 
 Workflow: `Draft -> Submitted -> Approved | Rejected (with comment) -> Resubmitted`. Every transition is written to an append-only audit table (who, when, from state, to state). A database constraint blocks self-approval.
+
+**Supervisor notifications:**
+
+The app emails the supervisor (the assigned approver) when a mentor submits a log entry for approval. This module is part of the log application, not a separate service.
+
+1. **Trigger:** the `Draft -> Submitted` and `Rejected -> Resubmitted` transitions. Saving a draft sends nothing.
+2. **Recipients:** the approver or approvers assigned to that mentor.
+3. **Each supervisor chooses how they are notified.** A `notification_pref` table (`user_id`, `mode` = `immediate` or `digest`, `digest_hour`) stores the choice. The default is immediate. Supervisors change it on a "My settings" page, and admins can override it.
+4. **Transactional outbox:** the database transaction that records the state change and the audit row also inserts a row into `notification_outbox` (`recipient`, `template`, `payload`, `status`, `attempts`, `created_at`, `sent_at`). A notice can never be lost, and a rolled-back submission never produces one.
+5. **Immediate mode:** after the commit, the app sends the email through the Communication Services Email SDK (`@azure/communication-email`) with its managed identity, then marks the outbox row as sent.
+6. **Retries and digests:** the timer function runs every 5 minutes. It claims pending rows with `SELECT ... FOR UPDATE SKIP LOCKED`, so an email is never sent twice.
+   - It retries failed immediate sends with backoff, up to a maximum number of attempts.
+   - At each digest supervisor's chosen hour, it combines their pending rows into one email.
+   - Sent rows older than 90 days are purged.
+7. **Content:** mentor name, submission date, number of entries and a link to the app. **The log text is not included in the email**, because recipients' Gmail mailboxes are outside Australia.
 
 **Sign-in rules (enforced in the Auth.js sign-in callback):**
 
@@ -144,6 +169,8 @@ The Google client secret is the one unavoidable shared secret in this design. It
 | Functions managed identity | PostgreSQL job role; permission to send on Communication Services | Database, ACS |
 | Support / auditors | Reader, Cost Management Reader | Resource group |
 
+Dev and Prod now share one resource group, so the TCS developers' Contributor role also covers Prod resources. Prod is protected by resource locks on the Prod app and the database server, by manual approval of Prod deployments, and by database-level separation: TCS developer identities get no role in `wam_prod`.
+
 ---
 
 ## 5. CI/CD
@@ -159,51 +186,70 @@ The Google client secret is the one unavoidable shared secret in this design. It
 
 ## 6. Monthly cost estimate (USD, Australia East, approximate)
 
-**Assumptions:** about 100 to 300 active users; up to a few hundred log entries a day; fewer than 20 GB web egress a month; fewer than 5,000 emails a month; database under 5 GB; 24x7 Prod; Dev PostgreSQL stopped outside working hours; no reserved instances (the grant does not cover them).
+**Assumptions:** about 100 to 300 active users; up to a few hundred log entries a day; fewer than 20 GB web egress a month; fewer than 10,000 emails a month (including immediate supervisor notifications); database under 5 GB; Dev and Prod both 24x7 on shared infrastructure; no reserved instances (the grant does not cover them).
 
 ### Recommended Azure Services
 
-Prod on App Service B2, Dev on B1, no deployment slots.
+One App Service plan B1 for both the Prod and Dev apps, one PostgreSQL server with separate Prod and Dev databases, no deployment slots.
 
 | Item | Cost Projection (Low) per month in USD | Cost Projection (High) per month in USD |
 |---|---:|---:|
-| App Service plan B2 Linux (2 vCPU, 3.5 GB): Prod | 28 | 32 |
-| App Service plan B1 Linux: Dev | 13 | 16 |
-| Front Door Standard (base about $35 plus requests/egress), WAF custom rules | 38 | 48 |
-| PostgreSQL Flexible Server B1ms, 32 GB, geo-redundant backup: Prod | 22 | 28 |
-| PostgreSQL Flexible Server B1ms, 32 GB: Dev (stopped off-hours by a scheduled job; storage still billed) | 8 | 12 |
-| Azure Functions Flex Consumption (timer jobs; free monthly grant) | 0 | 1 |
-| Storage account for Functions | 1 | 3 |
+| App Service plan B1 Linux (1 vCPU, 1.75 GB): Prod and Dev apps on one plan | 14 | 14 |
+| Front Door Standard ($35 base plus requests and data transfer; 0.5M to 3M requests, 5 to 20 GB), WAF custom rules | 37 | 43 |
+| PostgreSQL Flexible Server B1ms, 32 GB, geo-redundant backup: one server, databases `wam_prod` and `wam_dev` | 24 | 28 |
+| Azure Functions Flex Consumption (Prod and Dev timer apps, every 5 minutes; free monthly grant) | 0 | 3 |
+| Storage account for Functions | 1 | 2 |
 | Private DNS zone | 1 | 1 |
-| Azure Communication Services Email (about $0.25 per 1,000) | 1 | 3 |
-| Key Vault Standard (two secrets, few operations) | 1 | 1 |
+| Azure Communication Services Email ($0.25 per 1,000 plus $0.12 per GB; invites, reminders, supervisor notifications) | 1 | 3 |
+| Key Vault Standard (two secrets, few operations) | 0 | 1 |
 | Application Insights / Log Analytics (5 GB/month free; daily cap) | 0 | 8 |
-| Azure Monitor alert rules | 1 | 3 |
-| Azure DNS zone (optional) | 1 | 2 |
+| Azure Monitor alert rules (first 10 metric series free) | 0 | 3 |
+| Azure DNS public zone (optional) | 1 | 1 |
 | Google sign-in, managed identities, Defender free tier | 0 | 0 |
-| **Total per month** | **about 115** | **about 158** |
-| **Total per year** | **about 1,380** | **about 1,900** |
+| **Total per month** | **about 79** | **about 107** |
+| **Total per year** | **about 948** | **about 1,284** |
 
-Mid-point: about **$137/month, $1,640/year**. With 10% GST: about $1,800/year. Headroom against the grant before GST: roughly 5% to 30%.
+Mid-point: about **$93/month, $1,116/year**. With 10% GST: about $1,228/year. Headroom against the grant before GST: roughly 36% to 53%.
 
-**Grant:** this estimate assumes an Azure grant of **$2,000 a year**. With GST, the high case comes to about $2,090, which is **over the grant**. Confirm the grant amount with WAM, and whether GST is paid from it.
+**Grant:** this estimate assumes an Azure grant of **$2,000 a year**. With GST, the high case comes to about $1,412, which is **within the grant**. Confirm the grant amount with WAM, and whether GST is paid from it.
 
-**Price check:** these figures were checked against Azure public retail prices (pay-as-you-go, Australia East) in December 2026:
+**Price check (11 December 2026):** every line was validated against the Azure Retail Prices API (`prices.azure.com`), which is the price source behind the Azure Pricing Calculator. Prices are pay-as-you-go USD, Australia East, 730 hours a month:
 
-- App Service: B1 about $13.90/month, B2 about $27/month.
-- PostgreSQL: B1ms about $19/month, plus $0.138/GB-month storage.
-- Front Door Standard: $35 base, plus about $0.11/GB to users.
+| Meter | Unit price | Monthly |
+|---|---|---:|
+| App Service Basic Linux B1 / B2 | $0.019 / $0.037 per hour | $13.87 / $27.01 |
+| PostgreSQL Flexible Server B1ms / B2s compute | $0.026 / $0.104 per hour | $18.98 / $75.92 |
+| PostgreSQL Flexible Server storage | $0.138 per GB-month (32 GB) | $4.42 |
+| PostgreSQL backup storage (beyond the free amount, which equals provisioned storage) | $0.095 per GB-month (LRS) | 0 to about 4 with geo-redundancy |
+| Front Door Standard base fee | $35 per month | $35.00 |
+| Front Door Standard, Australia: requests / to users / origin to Front Door | $0.0113 per 10,000 / $0.112 per GB / $0.08 per GB | 1.5 to 7 |
+| Functions Flex Consumption on demand | free first 250,000 executions and 100,000 GB-s, then $0.000037 per GB-s | 0 at 512 MB instances; about $2.70 at 2 GB |
+| Communication Services Email | $0.00025 per email + $0.00012 per MB | about $2.60 for 10,000 |
+| Log Analytics ingestion | free first 5 GB, then $3.34 per GB | 0 to 8 |
+| Key Vault Standard operations | $0.03 per 10,000 | under $0.10 |
+| Private / public DNS zone | $0.50 per zone; $0.40 per million queries | about $0.50 each |
+| Blob storage Hot LRS (Functions) | $0.02 per GB-month plus operations | under $2 |
+| Azure Monitor metric alerts | first 10 series free, then $0.10 each | 0 to 3 |
+
+Set the Functions instance memory to 512 MB. At the default 2 GB, the two 5-minute timer apps exceed the free 100,000 GB-s and cost about $2.70 a month.
 
 ---
 
 ## 7. Cost levers
 
-- **Host Dev as a second app on the Prod plan** (saves $13 to 16, but shares CPU and memory with Prod).
-- **Prod on B1** if Node memory stays under about 1.5 GB (saves about $15).
+**Adopted in this estimate** (together these save about $35 to 50 a month compared with the earlier design of separate B2 Prod and B1 Dev plans and two PostgreSQL servers):
+
+- **Dev as a second app on the Prod plan** (saves about $14). Dev shares CPU and memory with Prod; Always On is off for Dev.
+- **Prod on B1 instead of B2** (saves about $13). Both apps must fit in 1.75 GB together.
+- **One PostgreSQL server with separate Dev and Prod databases** (saves $8 to 12 with a Dev stop/start schedule, or about $23 without one, and removes that schedule).
+
+**Available if needed:**
+
+- **Scale the plan up to B2** if Prod memory stays above 80% or CPU above 70% (about +$13 a month; a one-step change with no redeploy).
+- **Move the Dev database to its own server** if WAM wants stronger isolation (about +$23 a month, or $8 to 12 with a stop/start schedule).
 - **Locally redundant backup on Prod** if WAM accepts a lower disaster-recovery level (small saving).
 - **Drop Front Door** and use App Service managed certificates plus IP restrictions (saves about $40, but loses the WAF and rate limiting). Not recommended.
-- **Run the reminder job inside the app** instead of Functions (saves $1 to 4 and one resource, but needs single-instance care so the job does not run twice). Another option is to host the function app on the existing Prod App Service plan, which already has VNet integration and adds no cost.
-- **Automate the Dev PostgreSQL stop/start schedule** (for example a GitHub Actions cron job or an Azure Automation runbook). A stopped Flexible Server starts itself again after 7 days. Without the schedule, Dev PostgreSQL costs about $23/month instead of $8 to 12.
+- **Run the reminder job inside the app** instead of Functions (saves $1 to 4 and one resource, but needs single-instance care so the job does not run twice). Another option is to host the function app on the existing App Service plan, which already has VNet integration and adds no cost, but it would take memory from the shared B1 plan.
 - Reserved instances and savings plans are **not** covered by the grant.
 
 ---
@@ -225,11 +271,19 @@ Mid-point: about **$137/month, $1,640/year**. With 10% GST: about $1,800/year. H
 3. **Google dependency:** if Google sign-in is unavailable, nobody can log in. There is no fallback login by design.
 4. **Managed-identity database login:** the Entra token for PostgreSQL expires (about 1 hour). The `pg` pool must fetch a fresh token for each new connection (password callback). Test this early.
 5. **Communication Services with managed identity:** confirm the exact role needed to send email with an Entra token before relying on it.
-6. **Basic-tier App Service** has no slots or autoscale; a bad deploy means a short outage. Acceptable for a non-critical log tool.
-7. **Burstable PostgreSQL (B-series)** can throttle under sustained load. This is fine for this scale. If it becomes a problem, B2s costs about $76/month, roughly **$57/month more** than B1ms, which would push the annual total past the grant. Tune queries and indexes first.
-8. **Dev environment exposure and cost:** Dev is not behind Front Door, so keep its IP restrictions current. If the Dev PostgreSQL stop/start schedule fails, the server runs 24x7 (about +$13/month).
-9. **Functions networking:** the reminder job needs Flex Consumption (or a dedicated plan) with VNet integration to reach the private database. The classic Consumption plan would not connect.
-10. **Price accuracy:** figures were checked against Azure public retail prices in December 2026 and are still estimates. Re-run them in the Azure Pricing Calculator before sign-off.
+6. **Basic-tier App Service** has no slots or autoscale; a bad deploy means a short outage. Acceptable for a non-critical log tool. Because Dev shares the plan, a Dev deploy restarts only the Dev app, but a Dev memory leak can still affect Prod (risk 11).
+7. **Burstable PostgreSQL (B-series)** can throttle under sustained load. This is fine for this scale. If it becomes a problem, B2s costs about $76/month, roughly **$57/month more** than B1ms. That would bring the annual total to about $1,630 to $1,970 before GST. The high case would then exceed the grant once GST is added (about $2,160). Tune queries and indexes first.
+8. **Dev environment exposure:** Dev is not behind Front Door, so keep its IP restrictions current.
+9. **Functions networking:** the reminder job needs Flex Consumption (or a dedicated plan) with VNet integration to reach the private database. The classic Consumption plan would not connect. Confirm that Flex Consumption is available in Australia East, and whether the Dev and Prod function apps can share one Flex subnet.
+10. **Price accuracy:** unit prices were validated against the Azure Retail Prices API on 11 December 2026 (Section 6). The totals still depend on the usage assumptions; re-check them in the Azure Pricing Calculator before sign-off, and when prices change.
+11. **Shared App Service plan (noisy neighbour):** Prod and Dev share 1 vCPU and 1.75 GB RAM. Heavy Dev testing or a Dev memory leak slows Prod. Mitigations: Always On off for Dev, alerts on plan memory and CPU, and scaling to B2 (about +$13/month) if Prod memory stays above 80% or CPU above 70%.
+12. **Shared PostgreSQL server:** server restarts, maintenance and version upgrades affect Dev and Prod together. Dev load tests use the same burstable CPU credits that Prod depends on, so run them outside business hours. A point-in-time restore recovers the whole server to a new server, from which one database is copied back.
+13. **Database connection limit:** B1ms allows about 50 connections across both databases. Keep the fixed pool sizes in Section 2 and alert on connection count.
+14. **Email deliverability and limits:** the Azure-managed email domain has low sending limits. Supervisor notifications need a verified custom sending domain with SPF, DKIM and DMARC records so that Gmail does not mark them as spam. WAM must own or provide the domain.
+15. **DuckDB for reporting (assessed, not adopted):**
+    - DuckDB is not suitable as a layer between the app and PostgreSQL. It is an embedded, single-writer engine. App Service local disk is not shared between instances, and file locking on the `/home` network share is unreliable. All writes would still go to PostgreSQL, and a second copy of the data would sit outside the Entra authentication and audit trail. It would also use memory on the shared B1 plan.
+    - At this scale (under 5 GB, a few hundred rows a day), PostgreSQL indexes and materialized views cover WAM's reports at no extra cost.
+    - **Revisit** if reports become slow, need multi-year trends or must be shared with external analysts. The path then is a timer function using DuckDB (`@duckdb/node-api`) and its `postgres` extension. It reads through a read-only reporting role and writes Parquet snapshots to the existing Storage account. It runs in Functions, not on the App Service plan. DuckDB extensions must be bundled with the app, because by default they download at runtime. Also check whether Azure PostgreSQL Flexible Server allows the `pg_duckdb` extension.
 
 ---
 
@@ -239,9 +293,9 @@ Mid-point: about **$137/month, $1,640/year**. With 10% GST: about $1,800/year. H
 |---|---|
 | Q1 Email for Azure access | Individual TCS corporate emails for each developer (no shared or personal accounts), MFA enforced on guest accounts. |
 | Q2 Services | Front Door Standard, App Service, Functions (Flex Consumption), PostgreSQL Flexible Server, Key Vault, Application Insights/Log Analytics, Communication Services Email, VNet/Private DNS, Storage. No Container Apps, Container Registry or Entra External ID. End users sign in with Google. |
-| Q3 Costs beyond grant | Estimated about $1,380 to 1,900/year before GST, within a $2,000/year grant. The high case with GST (about $2,090) would exceed it. Exclusions are listed in Section 8. |
-| Q4 Contributor sufficiency | Mostly. Contributor cannot create role assignments (managed identity to Key Vault and Communication Services, CI identity). WAM either does these, or grants RBAC Administrator limited by conditions. The PostgreSQL Entra admin must also be set for each server. |
+| Q3 Costs beyond grant | Estimated about $948 to 1,284/year before GST, and about $1,043 to 1,412 with GST, within a $2,000/year grant. This assumes Dev and Prod share one B1 App Service plan and one PostgreSQL server (Section 7). Exclusions are listed in Section 8. |
+| Q4 Contributor sufficiency | Mostly. Contributor cannot create role assignments (managed identity to Key Vault and Communication Services, CI identity). WAM either does these, or grants RBAC Administrator limited by conditions. The PostgreSQL Entra admin must also be set on the shared server. |
 | Q5 Extra permissions | WAM registers resource providers: `Microsoft.Web`, `Microsoft.DBforPostgreSQL`, `Microsoft.Cdn`, `Microsoft.KeyVault`, `Microsoft.OperationalInsights`, `Microsoft.Insights`, `Microsoft.Communication`, `Microsoft.Storage`, `Microsoft.Network`. WAM (not TCS) owns the Google Cloud project and OAuth client and supplies the client ID and secret for Key Vault. No Entra External ID tenant or Microsoft Graph consent is needed. |
-| Q6 Australian hosting | Yes for all WAM data: App Service, Functions, PostgreSQL and Key Vault in Australia East, backups to Australia Southeast, Communication Services data location set to Australia. Only the Google sign-in step happens with Google. |
+| Q6 Australian hosting | Yes for all WAM data: App Service, Functions, PostgreSQL and Key Vault in Australia East, backups to Australia Southeast, Communication Services data location set to Australia. Outside Australia there are only two things: the Google sign-in step, and notification emails delivered to users' Gmail mailboxes. Those emails carry no log text. |
 
 ---
